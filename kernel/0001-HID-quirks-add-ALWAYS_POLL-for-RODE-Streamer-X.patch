@@ -1,0 +1,73 @@
+From: Sergey Kovalev <sergey@kovalev.org>
+Date: Sat, 22 Aug 2026 00:00:00 +0000
+Subject: [PATCH] HID: quirks: add HID_QUIRK_ALWAYS_POLL for RODE Streamer X
+ (19f7:0038)
+
+The RODE Streamer X exposes a vendor-defined HID interface (report descriptor
+begins 06 00 ff) alongside its USB-audio interfaces. The device treats a
+physical front-panel event (a pad press, an encoder turn, a mute-button press)
+as a report to be pushed on that interface's interrupt-IN endpoint, and its
+control task blocks until the host collects it.
+
+On Linux the interface is claimed only by hidraw, so usbhid submits the
+interrupt-IN URB in usbhid_open() and kills it in usbhid_close(). Between opens
+the endpoint is not serviced. If the user touches the front panel while no
+process holds the hidraw node open, the pushed report is never collected, the
+control task wedges, and the entire front panel (pads, encoders, mute buttons)
+stops responding until the device is power-cycled. USB audio is unaffected,
+so the failure is silent to the host.
+
+This is the same failure the quirk already addresses for the Corsair K95RGB
+(commit 282bf1fe6dca), the Cooler Master MM712 dongle (0be4253bf878) and the
+Beitong BTP-KP20D (bfff246b3a31): a vendor interface whose firmware blocks on
+an un-collected interrupt-IN report. Windows does not hit it because its HID
+stack keeps an interrupt-IN read outstanding from enumeration to unplug.
+
+Add HID_QUIRK_ALWAYS_POLL so usbhid submits the URB from probe and keeps it
+submitted regardless of open/close, matching the Windows behaviour.
+
+Reproduced and root-caused with usbmon captures of both stacks: under Windows
+(via QEMU usb-host) an interrupt-IN URB is pending continuously, app open or
+closed; under Linux every hidraw close() unlinks it and the next panel event
+wedges the device. Confirmed by an A/B on one boot: holding a hidraw handle
+open across a pad press keeps the panel alive; closing it and pressing again
+wedges it, with the pushed report never reaching the bus.
+
+Tested on 6.x with usbhid.quirks=0x19f7:0x0038:0x400 before submitting this
+static entry.
+
+Signed-off-by: Sergey Kovalev <sergey@kovalev.org>
+---
+ drivers/hid/hid-ids.h    | 3 +++
+ drivers/hid/hid-quirks.c | 1 +
+ 2 files changed, 4 insertions(+)
+
+diff --git a/drivers/hid/hid-ids.h b/drivers/hid/hid-ids.h
+index 341bf58..225a540 100644
+--- a/drivers/hid/hid-ids.h
++++ b/drivers/hid/hid-ids.h
+@@ -1251,6 +1251,9 @@
+ #define USB_DEVICE_ID_RETROUSB_SNES_RETROPAD	0x0003
+ #define USB_DEVICE_ID_RETROUSB_SNES_RETROPORT	0x00f1
+ 
++#define USB_VENDOR_ID_RODE		0x19f7	/* Freedman Electronics (RODE) */
++#define USB_DEVICE_ID_RODE_STREAMER_X	0x0038
++
+ #define USB_VENDOR_ID_ROCCAT		0x1e7d
+ #define USB_DEVICE_ID_ROCCAT_ARVO	0x30d4
+ #define USB_DEVICE_ID_ROCCAT_ISKU	0x319c
+diff --git a/drivers/hid/hid-quirks.c b/drivers/hid/hid-quirks.c
+index 8a0b51d..98cf70b 100644
+--- a/drivers/hid/hid-quirks.c
++++ b/drivers/hid/hid-quirks.c
+@@ -181,6 +181,7 @@ static const struct hid_device_id hid_quirks[] = {
+ 	{ HID_USB_DEVICE(USB_VENDOR_ID_REALTEK, USB_DEVICE_ID_REALTEK_READER), HID_QUIRK_NO_INIT_REPORTS },
+ 	{ HID_USB_DEVICE(USB_VENDOR_ID_RETROUSB, USB_DEVICE_ID_RETROUSB_SNES_RETROPAD), HID_QUIRK_INCREMENT_USAGE_ON_DUPLICATE },
+ 	{ HID_USB_DEVICE(USB_VENDOR_ID_RETROUSB, USB_DEVICE_ID_RETROUSB_SNES_RETROPORT), HID_QUIRK_INCREMENT_USAGE_ON_DUPLICATE },
++	{ HID_USB_DEVICE(USB_VENDOR_ID_RODE, USB_DEVICE_ID_RODE_STREAMER_X), HID_QUIRK_ALWAYS_POLL },
+ 	{ HID_USB_DEVICE(USB_VENDOR_ID_SAITEK, USB_DEVICE_ID_SAITEK_RUMBLEPAD), HID_QUIRK_BADPAD },
+ 	{ HID_USB_DEVICE(USB_VENDOR_ID_SAITEK, USB_DEVICE_ID_SAITEK_X52), HID_QUIRK_INCREMENT_USAGE_ON_DUPLICATE },
+ 	{ HID_USB_DEVICE(USB_VENDOR_ID_SAITEK, USB_DEVICE_ID_SAITEK_X52_2), HID_QUIRK_INCREMENT_USAGE_ON_DUPLICATE },
+
+-- 
+2.43.0

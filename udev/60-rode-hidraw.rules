@@ -1,0 +1,9 @@
+# RØDE devices (VID 19f7): grant the active seat user access to the vendor HID
+# interfaces so Linux control tooling can talk to them without root.
+KERNEL=="hidraw*", ATTRS{idVendor}=="19f7", TAG+="uaccess"
+
+# Also grant access to the raw USB device node. QEMU needs read-write on
+# /dev/bus/usb/<bus>/<dev> to pass the device through to a VM (used to run the
+# Windows RØDECaster App for protocol work). Without this the node is
+# root:root 0664 and `-device usb-host` fails with a permission error.
+SUBSYSTEM=="usb", ATTR{idVendor}=="19f7", TAG+="uaccess"

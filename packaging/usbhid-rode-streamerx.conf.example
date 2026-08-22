@@ -1,0 +1,47 @@
+# Drop-in for the RØDE Streamer X panel-wedge fix.
+#
+# HID_QUIRK_ALWAYS_POLL (0x400) tells usbhid to submit the vendor interface's
+# interrupt-IN URB from probe and keep it submitted regardless of whether any
+# process has the hidraw node open — exactly what the Windows HID stack does.
+# With it the front panel never wedges, however you use `streamerx`.
+#
+# Full explanation, including why the panel wedges without it:
+#   docs/kernel-quirk.md
+#
+# ---------------------------------------------------------------------------
+# WHICH METHOD YOU NEED DEPENDS ON HOW YOUR KERNEL WAS BUILT.
+#
+#   lsmod | grep usbhid
+#
+# A line of output means usbhid is a loadable MODULE — use (B), which takes
+# effect without a reboot. No output means it is built in (CONFIG_USB_HID=y),
+# so there is no module to reload and the parameter must go on the kernel
+# command line — use (A). It is read once at hid_init() and is read-only in
+# sysfs, so a reboot is required either way for (A).
+# ---------------------------------------------------------------------------
+
+# (A) BUILT IN — append this token to your kernel command line.
+#
+#     GRUB          /etc/default/grub -> GRUB_CMDLINE_LINUX_DEFAULT,
+#                   then: sudo grub-mkconfig -o /boot/grub/grub.cfg
+#     systemd-boot  add it to the entry's `options` line in /boot/loader/entries/
+#     Limine        /etc/default/limine -> KERNEL_CMDLINE[default]+=" ... ",
+#                   then: sudo limine-update
+#
+#     then reboot.
+
+usbhid.quirks=0x19f7:0x0038:0x400
+
+# (B) A MODULE — save the line below as /etc/modprobe.d/usbhid-rode.conf
+#     instead, then reload without rebooting:
+#
+#       sudo modprobe -r usbhid && sudo modprobe usbhid
+#
+#   options usbhid quirks=0x19f7:0x0038:0x400
+
+# Verify, either way:
+#   cat /proc/cmdline | grep -o 'usbhid.quirks=[^ ]*'   # method A only
+#   cat /sys/module/usbhid/parameters/quirks            # -> 0x19f7:0x0038:0x400,...
+#
+# (C) A third option, permanent and needing no boot parameter at all, is the
+#     two-line kernel patch in kernel/ — see docs/kernel-quirk.md.

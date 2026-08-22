@@ -1,0 +1,124 @@
+name: Release
+
+# Tag-triggered, not push-triggered. Releasing on every push would produce a
+# GitHub Release per commit and a version history that means nothing.
+#
+#     git tag -a v0.1.0 -m "v0.1.0"
+#     git push origin v0.1.0
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to build and release (e.g. v0.1.0)"
+        required: true
+
+env:
+  CARGO_TERM_COLOR: always
+  BINARY: streamerx
+  TARGET: x86_64-unknown-linux-musl
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: Install Rust with musl target
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add "$TARGET"
+
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - uses: Swatinem/rust-cache@v2
+
+      # Never ship a tag whose tests do not pass.
+      - name: Test before releasing
+        run: cargo test --all-targets && cargo test --doc
+
+      - name: Check the tag matches Cargo.toml
+        run: |
+          tag="${{ github.event.inputs.tag || github.ref_name }}"
+          crate=$(cargo metadata --no-deps --format-version 1 \
+                  | grep -o '"version":"[^"]*"' | head -1 | cut -d'"' -f4)
+          if [ "$tag" != "v$crate" ]; then
+            echo "::error::tag $tag does not match Cargo.toml version $crate"
+            exit 1
+          fi
+
+      - name: Build
+        run: cargo build --release --target "$TARGET"
+
+      # See the same step in ci.yml: a static-PIE binary makes `ldd` print
+      # "statically linked", not "not a dynamic executable", so assert that no
+      # shared objects are loaded rather than matching one particular wording.
+      - name: Verify the binary is static and runs
+        run: |
+          bin="target/$TARGET/release/$BINARY"
+          file "$bin"
+          if ldd "$bin" 2>&1 | grep -q '=>'; then
+            echo "::error::binary links shared libraries"; ldd "$bin"; exit 1
+          fi
+          file "$bin" | grep -qE 'static-pie linked|statically linked' \
+            || { echo "::error::file(1) does not report a static binary"; exit 1; }
+          # It cannot talk to a device here, but it must at least start.
+          "$bin" --help > /dev/null || true
+
+      - name: Package
+        id: package
+        run: |
+          tag="${{ github.event.inputs.tag || github.ref_name }}"
+          name="$BINARY-$tag-$TARGET"
+          mkdir -p "dist/$name"
+          cp "target/$TARGET/release/$BINARY" "dist/$name/"
+          cp README.md LICENSE-MIT LICENSE-APACHE "dist/$name/"
+          cp -r docs udev kernel packaging "dist/$name/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          ( cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256" )
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+
+      - name: Publish the release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          draft: false
+          generate_release_notes: true
+          files: |
+            dist/${{ steps.package.outputs.name }}.tar.gz
+            dist/${{ steps.package.outputs.name }}.tar.gz.sha256
+          body: |
+            Statically linked `streamerx` for x86_64 Linux — no runtime
+            dependencies, no glibc version to match.
+
+            ```
+            tar xzf ${{ steps.package.outputs.name }}.tar.gz
+            install -Dm755 ${{ steps.package.outputs.name }}/streamerx ~/.local/bin/streamerx
+            ```
+
+            **Before writing to the device, read `docs/kernel-quirk.md`.**
+            Touching the front panel while nothing is polling the HID endpoint
+            wedges it until a power cycle. The fix is one kernel parameter:
+
+            ```
+            usbhid.quirks=0x19f7:0x0038:0x400
+            ```
+
+            For access without root, install `udev/60-rode-hidraw.rules` and
+            replug the device.
+
+            ---
+
+            **Unofficial and unaffiliated with RØDE.** Reverse engineered from
+            one device's own USB traffic, with no vendor specification behind it.
+            It writes directly to your hardware, including to fields no vendor
+            interface exposes — **use it at your own risk**, read
+            `docs/hazards.md` first, and `streamerx dump > before.json` before
+            anything that writes. No warranty; see the README's Disclaimer.

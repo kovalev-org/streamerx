@@ -1,0 +1,43 @@
+[package]
+name = "streamerx"
+version = "0.1.0"
+edition = "2021"
+# 1.70 is where `Option::is_some_and` stabilised, which the CLI uses.
+#
+# `Cargo.lock` must stay at lockfile **version 3** for this to mean anything:
+# a modern Cargo writes version 4, which Cargo 1.70 refuses to parse, and the
+# MSRV job then fails before it compiles a line. The crate has no dependencies,
+# so the lockfile is three lines and there is nothing to gain from v4.
+rust-version = "1.70"
+authors = ["Sergey Kovalev <sergey@kovalev.org>"]
+description = "Control RØDE Streamer X / RØDECaster devices over their vendor HID protocol"
+documentation = "https://docs.rs/streamerx"
+repository = "https://github.com/kovalev-org/streamerx"
+homepage = "https://github.com/kovalev-org/streamerx"
+readme = "README.md"
+license = "MIT OR Apache-2.0"
+keywords = ["rode", "streamer-x", "hid", "audio", "rodecaster"]
+categories = ["hardware-support", "command-line-utilities", "multimedia::audio"]
+# `docs/`, `udev/`, `packaging/` and `kernel/` are NOT excluded on purpose: the
+# binary's own warnings, `--help` and the rustdoc all cite `docs/…`, and the
+# README's install step cites `udev/60-rode-hidraw.rules`. Excluding them would
+# ship a package whose every cross-reference is broken — the same defect the
+# repo split existed to remove, recreated for whoever unpacks the crate.
+exclude = ["/.github"]
+
+[lib]
+name = "streamerx"
+path = "src/lib.rs"
+
+[[bin]]
+name = "streamerx"
+path = "src/bin/streamerx.rs"
+
+[profile.release]
+# A single-file CLI with no dependencies: trade compile time for a small,
+# fast binary. `panic = "abort"` is safe here — nothing catches unwinds.
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

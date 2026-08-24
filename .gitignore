@@ -1,1 +1,3 @@
 /target
+# Editor state, not project content — this repo is the published half.
+/.idea

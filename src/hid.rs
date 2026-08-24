@@ -151,8 +151,12 @@ pub fn find() -> io::Result<PathBuf> {
 pub struct Hid {
     file: File,
     pub path: PathBuf,
-    /// Bytes received on the long IN report that have not yet formed a message.
-    rx: Vec<u8>,
+    /// Reassembles application messages from the long IN report.
+    ///
+    /// The framing itself is sans-io and lives in the crate root, so this
+    /// transport and the WebAssembly build share one implementation of it
+    /// rather than each carrying a copy that can drift.
+    rx: crate::Reassembler,
 }
 
 impl Hid {
@@ -165,7 +169,7 @@ impl Hid {
         Ok(Hid {
             file,
             path: path.to_path_buf(),
-            rx: Vec::new(),
+            rx: crate::Reassembler::new(),
         })
     }
 
@@ -194,11 +198,9 @@ impl Hid {
     /// Send one application message over the long OUT report, fragmenting as
     /// needed.
     pub fn send(&mut self, body: &[u8]) -> io::Result<()> {
-        let mut framed = Vec::with_capacity(4 + body.len());
-        framed.extend_from_slice(&(body.len() as u32).to_le_bytes());
-        framed.extend_from_slice(body);
-
-        for chunk in framed.chunks(LONG_PAYLOAD) {
+        // `frame_message` returns a whole number of report payloads, already
+        // zero padded, so this only has to prepend the report id.
+        for chunk in crate::frame_message(body).chunks(LONG_PAYLOAD) {
             let mut report = vec![0u8; 1 + LONG_PAYLOAD];
             report[0] = RID_OUT_LONG;
             report[1..1 + chunk.len()].copy_from_slice(chunk);
@@ -232,38 +234,17 @@ impl Hid {
     pub fn recv(&mut self, timeout: Duration) -> io::Result<Option<Vec<u8>>> {
         let deadline = Instant::now() + timeout;
         loop {
-            if let Some(msg) = self.take_message() {
+            if let Some(msg) = self.rx.take() {
                 return Ok(Some(msg));
             }
             let Some(report) = self.read_report(deadline)? else {
                 return Ok(None);
             };
             if report.first() == Some(&RID_IN_LONG) {
-                self.rx.extend_from_slice(&report[1..]);
+                self.rx.push(&report[1..]);
             }
             // Short IN reports (ping ACKs) are not part of the message stream.
         }
-    }
-
-    fn take_message(&mut self) -> Option<Vec<u8>> {
-        if self.rx.len() < 4 {
-            return None;
-        }
-        let len = u32::from_le_bytes(self.rx[..4].try_into().unwrap()) as usize;
-        // A run of zero padding at the end of a report decodes as length 0.
-        if len == 0 || len > 8 << 20 {
-            self.rx.clear();
-            return None;
-        }
-        if self.rx.len() < 4 + len {
-            return None;
-        }
-        let msg = self.rx[4..4 + len].to_vec();
-        self.rx.drain(..4 + len);
-        if self.rx.iter().all(|&b| b == 0) {
-            self.rx.clear();
-        }
-        Some(msg)
     }
 
     /// Discard whatever is queued, so a session starts from a known-empty

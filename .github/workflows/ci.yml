@@ -21,7 +21,7 @@ jobs:
         # floor in Cargo.toml by accident.
         toolchain: [stable, "1.70"]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install Rust ${{ matrix.toolchain }}
         run: |
@@ -40,7 +40,7 @@ jobs:
     name: fmt + clippy
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install Rust
         run: |
@@ -59,7 +59,7 @@ jobs:
     name: musl static build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install Rust with musl target
         run: |
@@ -87,3 +87,47 @@ jobs:
           fi
           file "$bin" | grep -qE 'static-pie linked|statically linked' \
             || { echo "::error::file(1) does not report a static binary"; exit 1; }
+
+  # The web GUI is a release artefact, so a break in it must surface on the
+  # commit that caused it, not at tag time. This also exercises the crate's
+  # `--no-default-features` build, which is the pure half the browser uses.
+  web:
+    name: web GUI (wasm)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust with the wasm target
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+
+      - run: sudo apt-get update && sudo apt-get install -y binaryen
+
+      - name: Build the single-file page
+        run: ./web/build.sh
+
+      # The whole point of the artefact is that it needs nothing but a browser.
+      - name: Check it is self-contained
+        run: |
+          page=web/dist/streamerx.html
+          if grep -qE 'src="https?://|href="https?://|@import|importScripts' "$page"; then
+            echo "::error::the page references something external"
+            grep -nE 'src="https?://|href="https?://|@import|importScripts' "$page"
+            exit 1
+          fi
+          bytes=$(stat -c%s "$page")
+          echo "self-contained, $bytes bytes"
+          [ "$bytes" -gt 100000 ] || { echo "::error::suspiciously small"; exit 1; }
+
+      # So the page can be tried from any branch without cutting a tag: the
+      # release attaches it too, but only at tag time.
+      - name: Upload the page
+        uses: actions/upload-artifact@v4
+        with:
+          name: streamerx-web
+          path: web/dist/streamerx.html
+          if-no-files-found: error

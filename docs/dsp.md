@@ -30,6 +30,7 @@ defaults, which is a different statement from being inert.
 
     hpfFrequency   Hz      = 20 + 180 * v^2
     hpfSlope       dB/oct  = 6 + 18 * v        a switch: only 0, 1/3, 2/3, 1 occur
+                                              ** the FILTER rolls off at TWICE this **
 
 `hpfLowerOn` and `hpfHigherOn` accept writes and read back, and are **inert** —
 measured across the range with `hpfFrequency` itself moving the signal in the
@@ -150,6 +151,112 @@ the vendor application warns. Save the channel first.
 ## The shapes, at a glance
 
 Three families cover everything:
+
+
+## Four fields that do nothing
+
+These live on the `CHANNEL` row, accept a write, and read back perfectly. They
+also do nothing to the audio, measured:
+
+| field | what was measured |
+|---|---|
+| `hpfLowerOn`, `hpfHigherOn` | All four combinations of the pair, at **both** 12 and 24 dB/oct, ten probe tones from 35 Hz to 400 Hz. Largest departure from both-off: **0.65 dB** — while the filter itself moved the same tones **96 dB** in the same readings. |
+| `channelPanL`, `channelPanR` | Swept `(0,1) (1,0) (0,0) (1,1)` as integers **and** as doubles, on two different channels. The L−R gap stayed inside 25.19–27.12 dB, while `channelPan` moved the same signal **260 dB** in the same session. |
+
+They are therefore **absent from `dsp::CHAIN`**, so neither `streamerx advanced`
+nor a GUI built on it offers a control that cannot control anything. The
+`dsp::INERT` table records each one with the measurement that retired it, and a
+test asserts the two lists never overlap again.
+
+`streamerx set` and `streamerx dump` still reach them. This is a statement about
+what is worth *showing*, not a claim that the firmware lacks the field — and
+"inert" means inert **where it was looked at**. A pair of flags that survives ten
+probe tones at two slopes is not proven inert at every setting that exists; it is
+proven not worth a knob.
+
+## The EQ Q controls have a measured unit
+
+The vendor app has no Q control, so these three had no displayed number to
+calibrate against and were long carried as "live but uncalibrated". Measured
+2026-08-24 through the loopback rig on **all three bands**: each boosted to
+maximum in turn with the other two switched out, probed on a grid placed in
+octaves either side of that band's own centre, and Q read off the −3 dB
+bandwidth of the peak.
+
+| travel | low | mid | high | shipped mean |
+|---|---|---|---|---|
+| 0.00 | 1.11 | 1.03 | 1.08 | 1.07 |
+| 0.25 | 2.38 | 1.83 | 2.50 | 2.24 |
+| 0.50 | 6.33 | 5.25 | 6.74 | 6.11 |
+| 0.75 | 9.91 | 10.89 | 13.43 | 11.41 |
+| 1.00 | 18.03 | 20.66 | 20.48 | 19.72 |
+
+Shipped as `dsp::EQ_Q` — a table, not a fit, because the law is neither a
+formula nor tidily monotone. The three bands agree within the scatter of the
+method, so one table serves all of them.
+
+**The probe grid has to follow the centre frequency**, and an earlier table
+published here did not. A fixed-Hz grid cannot resolve a high-Q bell: at Q = 20
+the −3 dB band is 50 Hz wide at 1 kHz and 225 Hz at 4.5 kHz, so sampling
+off-centre makes the peak look lower *and* the band look wider — it understates
+Q exactly where Q is highest. That first attempt reported the law "saturating
+near Q = 10" and this document printed its numbers (0.79 … 10.07). **Both are
+withdrawn**: on a centre-relative grid Q keeps climbing to ~20.
+
+**`eqLowShelf` names the frequency, but the band measures as a BELL.** Its lift
+holds at ~12.7 dB and falls away on *both* sides of 200 Hz, which a shelf does
+not do. The earlier claim here that the low band is a shelf "where Q shapes the
+transition rather than a bandwidth" is **withdrawn** — it was read off the
+property name, not measured. Peak height is flat across the whole Q travel on
+all three bands: they narrow, they do not shrink.
+
+The peak measured 11.7–12.1 dB against the +12 dB `eqMidGain` predicts, which is
+the first acoustic confirmation of that gain curve.
+
+## The compressor is not a textbook compressor
+
+Measured twice with a level ramp and once with steady tones held 2.5 s each:
+
+- the displayed **ratio is accurate** — a nominal 4.5:1 measures 4.2–6.1:1
+- the **knee is wide**, roughly 30 dB, so the full ratio only arrives 15–20 dB
+  above the threshold
+- **gain reduction is clamped at ≈12.6 dB.** Confirmed by two independently
+  built rigs: the clamp sits in the gain computer *before* make-up gain (adding
+  +9 dB of make-up caps net reduction at 12.6−9.0), and is independent of
+  threshold, ratio, time constants, processing mode and everything downstream.
+  Below the clamp the compressor tracks its displayed ratio faithfully.
+  Above it, reduction stops *growing* — it does not stop happening: quiet
+  material still gets ~0 dB and loud material still gets 12.6 dB, which is a
+  12 dB compression of the dynamic range. At sane thresholds the clamp is not
+  reached at all: at −20 dB it is still compressing at 2.26:1 at full scale
+- it is **frequency-independent** (0.06 dB spread, 100 Hz–3 kHz) and gives about
+  0.8 dB less reduction on pink noise than on a sine, which is crest factor
+
+Anything drawing a compressor curve for this device needs the knee and the
+ceiling, or it draws a compressor the hardware does not contain.
+
+## The high-pass slope is labelled at half its real value
+
+`hpfSlope` above transcribes what the vendor app *prints*. MEASURED in audio,
+twice, with the corner at 200 Hz and the fit taken where the roll-off is
+asymptotic, the filter falls at **twice** that:
+
+| the app prints | the filter does |
+|---|---|
+| 6 dB/oct | 12.0 |
+| 12 dB/oct | 23.9 |
+| 18 dB/oct | 35.9 |
+| 24 dB/oct | ~46 (measurement floor-limited; ~47 excluding the lowest probe) |
+
+Repeatable to 0.6 dB/octave between runs. The curve is kept as-is because it
+reproduces the app's display, which is what a user comparing the two will see —
+but anything **drawing** the filter, or reasoning about how much it removes,
+must double it.
+
+`hpfSlope` is also a **four-position switch** that the tree exposes as a
+continuous field. Writing 0.5 — nominally 15 dB/oct — measured 35.7 and 35.4,
+indistinguishable from the 18 position and nowhere near 30. Intermediate values
+snap; they do not interpolate.
 
 - **linear** `a + b*v` — thresholds, gains, hysteresis, pan, HPF slope
 - **quadratic** `a + b*v²` — every frequency except the de-esser's, and the ratios

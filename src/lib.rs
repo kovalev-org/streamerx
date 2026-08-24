@@ -57,11 +57,24 @@
 //!
 //! [`ValueTree`]: https://docs.juce.com/master/classValueTree.html
 
+/// The hidraw transport. Off with `--no-default-features`, which is how the
+/// crate is built for `wasm32-unknown-unknown`: everything below this module is
+/// pure computation on bytes and trees, so the browser build keeps the codec,
+/// the addressing, the DSP curves and VoxLab, and drops only the file I/O.
+#[cfg(feature = "hidraw")]
 pub mod hid;
 pub mod vt;
 
+/// The C ABI the single-file web GUI drives. No dependencies, no wasm-bindgen:
+/// the page owns WebHID in JavaScript and hands byte slices across.
+#[cfg(target_arch = "wasm32")]
+pub mod wasm;
+
+#[cfg(feature = "hidraw")]
 use hid::Hid;
+#[cfg(feature = "hidraw")]
 use std::io;
+#[cfg(feature = "hidraw")]
 use std::time::Duration;
 use vt::{Node, Reader, Seg, Value};
 
@@ -95,6 +108,104 @@ pub const MSG_ADD_CHILD: u8 = 0x03;
 /// from RØDECaster App 2.0.111.
 pub const HELLO: [u8; 4] = [0xad, 0x10, 0xa7, 0xb0];
 
+/// Payload bytes in one long report, either direction (report 3 OUT, 4 IN).
+pub const REPORT_PAYLOAD: usize = 255;
+
+/// Split one application message into report payloads.
+///
+/// `message = u32 LE length-of-body, then body`, then as many
+/// [`REPORT_PAYLOAD`]-byte reports as that needs, the last zero padded. The
+/// return value is always a whole number of reports, so a caller sends
+/// `chunks(REPORT_PAYLOAD)` and nothing else. Report *ids* are the transport's
+/// business and are not included — the hidraw transport prepends one byte, and
+/// WebHID passes the id to `sendReport` separately.
+pub fn frame_message(body: &[u8]) -> Vec<u8> {
+    let mut framed = Vec::with_capacity(4 + body.len());
+    framed.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    framed.extend_from_slice(body);
+    // `div_ceil` is 1.73; this crate supports 1.70.
+    let reports = (framed.len() + REPORT_PAYLOAD - 1) / REPORT_PAYLOAD;
+    framed.resize(reports * REPORT_PAYLOAD, 0);
+    framed
+}
+
+/// Reassembles application messages from a stream of long IN report payloads.
+///
+/// Sans-io on purpose: this is the half of the transport that the browser build
+/// needs and the half that has no business touching a file descriptor. There is
+/// **no resynchronisation** and the protocol has no retransmit, so one lost
+/// report of the ~241 in a full-state push means the message never completes —
+/// [`take`] keeps returning `None` rather than inventing a tree.
+///
+/// [`take`]: Reassembler::take
+#[derive(Debug, Default)]
+pub struct Reassembler {
+    buf: Vec<u8>,
+}
+
+impl Reassembler {
+    /// `const` so a `thread_local!` can build one without a lazy init.
+    pub const fn new() -> Self {
+        Reassembler { buf: Vec::new() }
+    }
+
+    pub fn push(&mut self, payload: &[u8]) {
+        self.buf.extend_from_slice(payload);
+    }
+
+    pub fn clear(&mut self) {
+        self.buf.clear();
+    }
+
+    /// Bytes held that have not yet formed a message — diagnostic only.
+    pub fn pending(&self) -> usize {
+        self.buf.len()
+    }
+
+    /// The next complete message body, or `None` if one has not arrived.
+    ///
+    /// A message occupies a **whole number of reports**: the tail of its last
+    /// one is zero padding and the next message begins at the following report
+    /// boundary. So this consumes to that boundary rather than to the end of
+    /// the body — which is also what makes two messages arriving back to back
+    /// both come out. The earlier code kept the padding, then read it as a
+    /// length of zero on the next call and cleared the whole buffer, throwing
+    /// away any message that had arrived behind it.
+    ///
+    /// Callers must push whole report payloads, which keeps the buffer aligned.
+    pub fn take(&mut self) -> Option<Vec<u8>> {
+        // LOOP, so a dropped report does not strand what is queued behind it.
+        // This used to `return None` after dropping padding, which contradicted
+        // the comment below: a complete message already sitting after the
+        // padding was not returned, and `Hid::recv` went back to waiting on the
+        // endpoint for a report that had in fact already arrived. If it was the
+        // last of a burst, recv timed out and `sync` reported "device did not
+        // send its state tree" — the string this project treats as the wedge.
+        loop {
+            if self.buf.len() < 4 {
+                return None;
+            }
+            let len = u32::from_le_bytes(self.buf[..4].try_into().unwrap()) as usize;
+            // All-zero where a length should be is padding, or a report we are
+            // not aligned to. Drop that ONE report and try again at the next
+            // boundary, rather than discarding everything queued behind it.
+            if len == 0 || len > 8 << 20 {
+                let drop = REPORT_PAYLOAD.min(self.buf.len());
+                self.buf.drain(..drop);
+                continue;
+            }
+            if self.buf.len() < 4 + len {
+                return None;
+            }
+            let msg = self.buf[4..4 + len].to_vec();
+            let reports = (4 + len + REPORT_PAYLOAD - 1) / REPORT_PAYLOAD;
+            let consumed = reports * REPORT_PAYLOAD;
+            self.buf.drain(..consumed.min(self.buf.len()));
+            return Some(msg);
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum Event {
     /// The device sent its complete state.
@@ -116,12 +227,14 @@ pub enum Event {
     Unknown { msg_type: u8, body: Vec<u8> },
 }
 
+#[cfg(feature = "hidraw")]
 pub struct Streamer {
     pub hid: Hid,
     /// Last known full state, updated by [`Streamer::sync`].
     pub tree: Option<Node>,
 }
 
+#[cfg(feature = "hidraw")]
 impl Streamer {
     pub fn open_default() -> io::Result<Streamer> {
         Ok(Streamer {
@@ -546,6 +659,8 @@ pub mod dsp {
         DbPerOctave,
         /// −100 hard left, 0 centre, +100 hard right.
         Pan,
+        /// Filter Q — dimensionless, so it prints bare.
+        Q,
     }
 
     impl Unit {
@@ -558,6 +673,7 @@ pub mod dsp {
                 Unit::Percent => "%",
                 Unit::DbPerOctave => "dB/Oct",
                 Unit::Pan => "",
+                Unit::Q => "",
             }
         }
     }
@@ -572,6 +688,9 @@ pub mod dsp {
         Quadratic(f64, f64),
         /// `a * b^v` — every time constant, and the de-esser frequency.
         Exponential(f64, f64),
+        /// A measured table, interpolated. For a control whose law is neither a
+        /// formula nor monotone in any tidy way — see [`EQ_Q`].
+        Table(&'static [(f64, f64)]),
         /// `-100 + 100*√(1-v)`. INVERTED: v=0 is 0 dB of attenuation, v=1 is
         /// −100 dB. A JUCE `NormalisableRange(-100, 0, skew 2.0)` driven by
         /// `1 - v`; an identity, not a fit (max residual 7e-15 dB).
@@ -585,6 +704,7 @@ pub mod dsp {
                 Curve::Quadratic(a, b) => a + b * v * v,
                 Curve::Exponential(a, b) => a * b.powf(v),
                 Curve::GateRange => -100.0 + 100.0 * (1.0 - v).sqrt(),
+                Curve::Table(t) => interp(t, v),
             }
         }
 
@@ -602,17 +722,94 @@ pub mod dsp {
                 // −100..0 dB and nothing outside it is representable.
                 Curve::GateRange if !(-100.0..=0.0).contains(&real) => f64::NAN,
                 Curve::GateRange => 1.0 - ((real + 100.0) / 100.0).powi(2),
+                // The table is monotone, so run the interpolation backwards.
+                Curve::Table(t) => {
+                    if real <= t[0].1 {
+                        return t[0].0;
+                    }
+                    if real >= t[t.len() - 1].1 {
+                        return t[t.len() - 1].0;
+                    }
+                    let i = t.partition_point(|&(_, y)| y <= real).max(1);
+                    let (x0, y0) = t[i - 1];
+                    let (x1, y1) = t[i];
+                    if (y1 - y0).abs() < f64::EPSILON {
+                        x0
+                    } else {
+                        x0 + (real - y0) / (y1 - y0) * (x1 - x0)
+                    }
+                }
             }
         }
     }
 
+    /// Linear interpolation over a `(position, value)` table, clamped at both
+    /// ends. The table must be sorted by position.
+    fn interp(t: &[(f64, f64)], v: f64) -> f64 {
+        if v <= t[0].0 {
+            return t[0].1;
+        }
+        if v >= t[t.len() - 1].0 {
+            return t[t.len() - 1].1;
+        }
+        let i = t.partition_point(|&(x, _)| x <= v).max(1);
+        let (x0, y0) = t[i - 1];
+        let (x1, y1) = t[i];
+        y0 + (v - x0) / (x1 - x0) * (y1 - y0)
+    }
+
+    /// The EQ Q controls' travel, measured on **all three bands**.
+    ///
+    /// MEASURED 2026-08-24 through the loopback rig: each band boosted to
+    /// maximum in turn with the other two switched out, probed on a grid placed
+    /// in octaves either side of that band's own centre, and Q read off the
+    /// −3 dB bandwidth of the resulting peak.
+    ///
+    /// ```text
+    /// travel    low     mid    high
+    /// 0.00     1.11    1.03    1.08
+    /// 0.25     2.38    1.83    2.50
+    /// 0.50     6.33    5.25    6.74
+    /// 0.75     9.91   10.89   13.43
+    /// 1.00    18.03   20.66   20.48
+    /// ```
+    ///
+    /// The three agree within the scatter of the method, so one table serves
+    /// all of them. The values below are the mean.
+    ///
+    /// **The probe grid has to follow the centre frequency.** A fixed Hz grid
+    /// cannot resolve a high-Q bell: at Q = 20 the −3 dB band is 50 Hz wide at
+    /// 1 kHz and 225 Hz at 4.5 kHz. Sampling off-centre makes the peak look
+    /// lower *and* the band look wider — it understates Q exactly where Q is
+    /// highest. A first attempt on a fixed grid reported the law saturating
+    /// near Q = 10; on a proper grid it keeps climbing to ~20.
+    ///
+    /// **`eqLowShelf` names the frequency, but the band measures as a BELL.**
+    /// Its lift holds at ~12.7 dB and falls away on both sides of 200 Hz, which
+    /// a shelf does not do. The peak height is flat across the whole Q travel
+    /// on all three bands — they narrow, they do not shrink.
+    pub const EQ_Q: &[(f64, f64)] = &[
+        (0.00, 1.07),
+        (0.25, 2.24),
+        (0.50, 6.11),
+        (0.75, 11.41),
+        (1.00, 19.72),
+    ];
+
     /// Every parameter whose real unit is known, with its curve.
     ///
-    /// `eqLowQ`, `eqMidQ` and `eqHighQ` are deliberately absent: they are live
-    /// and writable, but the vendor app has no UI for them, so there is no
-    /// displayed number to have calibrated against (`docs/dsp.md`).
+    /// `eqLowQ`, `eqMidQ` and `eqHighQ` used to be absent here, because the
+    /// vendor app has no UI for them and so offered no number to calibrate
+    /// against. They are now present, calibrated against the hardware instead
+    /// of against the app — see [`EQ_Q`].
     const CURVES: &[(&str, Curve, Unit)] = &[
         ("hpfFrequency", Curve::Quadratic(20.0, 180.0), Unit::Hz),
+        // Transcribes what the vendor app PRINTS. MEASURED in audio, twice:
+        // the filter actually rolls off at TWICE this — the app's 12 dB/Oct is
+        // a 24 dB/octave filter. Kept as the app's number so a user comparing
+        // the two sees the same thing; anything drawing or reasoning about the
+        // filter must double it. It is also a four-position switch, and writing
+        // between the positions snaps rather than interpolating (`docs/dsp.md`).
         ("hpfSlope", Curve::Linear(6.0, 18.0), Unit::DbPerOctave),
         ("noiseGateThreshold", Curve::Linear(-60.0, 60.0), Unit::Db),
         (
@@ -657,6 +854,11 @@ pub mod dsp {
         ("aphexAETune", Curve::Quadratic(600.0, 4400.0), Unit::Hz),
         ("aphexAEMix", Curve::Linear(0.0, 100.0), Unit::Percent),
         ("channelPan", Curve::Linear(-100.0, 200.0), Unit::Pan),
+        // Measured, not derived from any app readout — the vendor app has no Q
+        // control at all, so this is a number only a host can see. See `EQ_Q`.
+        ("eqLowQ", Curve::Table(EQ_Q), Unit::Q),
+        ("eqMidQ", Curve::Table(EQ_Q), Unit::Q),
+        ("eqHighQ", Curve::Table(EQ_Q), Unit::Q),
     ];
 
     fn curve(prop: &str) -> Option<(Curve, Unit)> {
@@ -706,27 +908,101 @@ pub mod dsp {
             Unit::Pan if real < 0.0 => format!("L {:.0}%", -real),
             Unit::Pan => format!("R {real:.0}%"),
             Unit::Ratio => format!("{real:.1}:1"),
+            Unit::Q => format!("Q {real:.2}"),
             u => format!("{real:.2} {}", u.suffix()),
         })
     }
 
+    /// Every channel-strip parameter's **factory value**, read out of a dump
+    /// taken immediately after `SYSTEM.updateResetDeviceRequested`.
+    ///
+    /// This is what "default" means on this device — not a guess, and not the
+    /// vendor app's idea of a preset, which it pushes over the top on connect.
+    /// A UI's reset-to-default and a CLI's `--reset` should agree, so it lives
+    /// here rather than in either of them.
+    pub const FACTORY: &[(&str, f64)] = &[
+        ("hpfFrequency", 0.527_046_263_217_926),
+        ("hpfSlope", 0.333_333_343_267_440_8),
+        ("deesserThreshold", 0.666_666_686_534_881_6),
+        ("deesserFrequency", 0.755_928_933_620_452_9),
+        ("deesserRatio", 0.471_404_522_657_394_4),
+        ("deesserAttack", 0.422_549_009_323_120_1),
+        ("deesserRelease", 0.389_029_949_903_488_16),
+        ("deesserGain", 0.0),
+        ("noiseGateThreshold", 0.25),
+        ("noiseGateRange", 0.300_000_011_920_928_96),
+        ("noiseGateAttack", 0.619_280_338_287_353_5),
+        ("noiseGateHold", 0.0),
+        ("noiseGateRelease", 0.375_803_679_227_829),
+        ("noiseGateHysteresis", 0.200_000_002_980_232_24),
+        ("compressorThreshold", 0.666_666_686_534_881_6),
+        ("compressorRatio", 0.408_248_305_320_739_75),
+        ("compressorAttack", 0.422_549_009_323_120_1),
+        ("compressorRelease", 0.389_029_949_903_488_16),
+        ("compressorGain", 0.222_222_223_877_906_8),
+        ("eqLowGain", 0.5),
+        ("eqLowQ", 0.020_202_022_045_850_754),
+        ("eqLowShelf", 0.666_666_686_534_881_6),
+        ("eqMidGain", 0.5),
+        ("eqMidQ", 0.040_404_044_091_701_51),
+        ("eqMidBell", 0.333_333_343_267_440_8),
+        ("eqHighGain", 0.5),
+        ("eqHighQ", 0.020_202_022_045_850_754),
+        ("eqHighBell", 0.894_427_180_290_222_2),
+        ("aphexAEMix", 0.550_000_011_920_929),
+        ("aphexAETune", 0.811_844_170_093_536_4),
+        ("aphexBBDrive", 0.550_000_011_920_929),
+        ("aphexBBTune", 0.345_032_781_362_533_57),
+        ("channelPan", 0.5),
+    ];
+
+    /// The factory value for one parameter, or `None` if it has none recorded.
+    pub fn factory(prop: &str) -> Option<f64> {
+        FACTORY.iter().find(|(p, _)| *p == prop).map(|&(_, v)| v)
+    }
+
+    /// Fields that live on the `CHANNEL` row, accept a write, read back
+    /// perfectly — and do nothing to the audio.
+    ///
+    /// They are deliberately absent from [`CHAIN`], so neither the CLI's
+    /// `advanced` listing nor a GUI built on it offers a control that cannot
+    /// control anything. `streamerx set` and `streamerx dump` still reach them:
+    /// this is a statement about what is worth *showing*, not a claim that the
+    /// firmware lacks the field.
+    ///
+    /// Each entry is `(property, what was measured)`.
+    pub const INERT: &[(&str, &str)] = &[
+        (
+            "hpfLowerOn",
+            "all four combinations with hpfHigherOn, at BOTH 12 and 24 dB/oct, \
+             ten probe tones: largest departure 0.65 dB while the filter itself \
+             moved the same tones 96 dB in the same session",
+        ),
+        (
+            "hpfHigherOn",
+            "as hpfLowerOn — the pair was swept together and separately",
+        ),
+        (
+            "channelPanL",
+            "swept (0,1) (1,0) (0,0) (1,1) as ints and as doubles on CHANNEL{0} \
+             and CHANNEL{4}: the L-R gap stayed inside 25.19..27.12 dB while \
+             channelPan moved the same signal 260 dB in the same session",
+        ),
+        ("channelPanR", "as channelPanL — swept as a pair and singly"),
+    ];
+
     /// The chain, grouped the way the vendor app's seven Advanced pages are.
+    ///
+    /// Parameters measured to do nothing are left out; see [`INERT`]. That also
+    /// makes this an accurate picture of the app's pages, which never offered
+    /// them either.
     ///
     /// The order is the app's paging order, which is also signal order apart
     /// from the exciter: high-pass, de-esser, gate, compressor, EQ, exciter,
     /// pan. Each group's first entry is its on/off switch — the black stompbox
     /// button in the pedal graphic, not the lamp under it.
     pub const CHAIN: &[(&str, &[&str])] = &[
-        (
-            "high-pass",
-            &[
-                "hpfOn",
-                "hpfFrequency",
-                "hpfSlope",
-                "hpfLowerOn",
-                "hpfHigherOn",
-            ],
-        ),
+        ("high-pass", &["hpfOn", "hpfFrequency", "hpfSlope"]),
         (
             "de-esser",
             &[
@@ -790,10 +1066,7 @@ pub mod dsp {
                 "aphexBBTune",
             ],
         ),
-        (
-            "pan",
-            &["channelPanOn", "channelPan", "channelPanL", "channelPanR"],
-        ),
+        ("pan", &["channelPanOn", "channelPan"]),
     ];
 }
 
@@ -816,6 +1089,119 @@ pub mod dsp {
 /// in the vendor app while capturing usbmon, fitting the device's pushes, and
 /// then verified by predicting from the host: worst error 1.34e-7 across the
 /// ten parameters, i.e. float32 epsilon. Each dial drives a disjoint set.
+/// The mixer fader's taper: stored position 0..1 -> dB.
+///
+/// MEASURED 2026-08-24 through the loopback rig, sweeping `MIX{70}` — the host's
+/// own monitor cell — against a 997 Hz host tone and reading the capture with a
+/// Hann-windowed FFT. 79-85 dB of range above the noise floor, median
+/// repeatability 0.10 dB.
+///
+/// **Run twice at two different gains**, 10.8 dB apart, to rule out the top of
+/// the sweep saturating: the two curves agree to within 0.28 dB at every point,
+/// so the shape is the fader's and not the rig's.
+///
+/// The taper is not any tidy formula. Its middle is dB-linear at about −60 dB
+/// per unit of position, it dives past −200 dB/unit below 0.2, and it has a
+/// **flat spot straddling 0.667..0.750** — barely 0.3 dB across a span where the
+/// neighbours move 2 dB — which reproduced in both runs. That plateau sits
+/// exactly where every vendor profile parks its faders, so it reads as a
+/// deliberate detent at the default rather than an artefact. A table is
+/// therefore the honest representation; a curve fit would smooth away a real
+/// feature of the hardware.
+///
+/// The numbers are **dB relative to the fader's own maximum**, not absolute
+/// gain: nothing in this rig establishes an absolute 0 dB reference, so the
+/// scale that can be stated honestly is "how far down from the top".
+pub mod fader {
+    /// `(position, dB below maximum)`, in position order.
+    ///
+    /// Four samples per point: two monitor-cell sweeps at levels 10.8 dB apart,
+    /// averaged, with a stream-send sweep agreeing to a median of 0.07 dB.
+    pub const TAPER: &[(f64, f64)] = &[
+        (0.042, -60.92),
+        (0.083, -55.86),
+        (0.125, -47.97),
+        (0.167, -37.88),
+        (0.208, -29.43),
+        (0.250, -26.90),
+        (0.292, -24.42),
+        (0.333, -21.92),
+        (0.375, -19.46),
+        (0.417, -16.94),
+        (0.458, -14.47),
+        (0.500, -11.91),
+        (0.542, -10.76),
+        (0.583, -9.46),
+        (0.625, -7.72),
+        (0.667, -5.90),
+        (0.700, -5.97),
+        (0.708, -5.99),
+        (0.710, -5.97),
+        (0.750, -5.64),
+        (0.792, -4.69),
+        (0.833, -4.03),
+        (0.875, -3.34),
+        (0.917, -2.55),
+        (0.958, -1.26),
+        (1.000, 0.00),
+    ];
+
+    /// Where the vendor app parks every profile, and the factory's own value.
+    pub const DEFAULT_POSITION: f64 = 0.71;
+
+    /// dB below maximum for a fader position, linearly interpolated between
+    /// measured points.
+    ///
+    /// Returns `None` at or below the lowest measured position: the sweep's
+    /// bottom point sits 61 dB down and the next one is the noise floor, so
+    /// anything below that is not a measurement and should be shown as off
+    /// rather than as a number.
+    ///
+    /// ```
+    /// use streamerx::fader;
+    /// assert_eq!(fader::db(1.0), Some(0.0));
+    /// let at_default = fader::db(0.71).unwrap();
+    /// assert!((at_default - -5.97).abs() < 0.01);
+    /// assert!(fader::db(0.0).is_none());
+    /// ```
+    pub fn db(position: f64) -> Option<f64> {
+        if !position.is_finite() {
+            return None;
+        }
+        let first = TAPER[0];
+        if position < first.0 {
+            return None;
+        }
+        if position >= 1.0 {
+            return Some(0.0);
+        }
+        let i = TAPER.partition_point(|&(p, _)| p <= position);
+        if i == 0 {
+            return Some(first.1);
+        }
+        if i >= TAPER.len() {
+            return Some(TAPER[TAPER.len() - 1].1);
+        }
+        let (p0, d0) = TAPER[i - 1];
+        let (p1, d1) = TAPER[i];
+        let t = if (p1 - p0).abs() < f64::EPSILON {
+            0.0
+        } else {
+            (position - p0) / (p1 - p0)
+        };
+        Some(d0 + t * (d1 - d0))
+    }
+
+    /// `"-5.97 dB"`, or `"off"` below the measured range.
+    pub fn show(position: f64) -> String {
+        match db(position) {
+            Some(v) if v > -0.005 => "0.0 dB".to_string(),
+            Some(v) => format!("{v:.1} dB"),
+            None => "off".to_string(),
+        }
+    }
+}
+
 pub mod voxlab {
     /// The three dials, in the order the CLI and the device both take them.
     ///
@@ -1324,12 +1710,16 @@ pub fn brightness(tree: &Node) -> (Option<i32>, Option<i32>) {
 
 pub fn input_label(input_id: i32) -> &'static str {
     match input_id {
-        0 => "mic/instrument",
-        1 => "headset",
-        2 => "wireless mic",
-        7 => "USB 1 (PC)",
+        0 => "Mic/Instrument",
+        1 => "Headset",
+        2 => "Wireless Mic",
+        // Named for what it IS rather than which socket it is. USB 1 carries
+        // the host's own playback back into the mixer, which is the hardware
+        // loopback this project exists partly to switch off — calling it
+        // "USB 1" tells a user nothing about why it matters.
+        7 => "USB (loopback)",
         8 => "HDMI",
-        9 => "USB 2",
+        9 => "USB Mic",
         11 => "SMART pads",
         -1 => "(unused)",
         _ => "?",
@@ -1415,6 +1805,185 @@ pub fn strips(tree: &Node) -> Vec<Strip> {
 }
 
 #[cfg(test)]
+mod framing_tests {
+    use super::*;
+
+    #[test]
+    fn frame_message_pads_to_whole_reports() {
+        // 4 length bytes + 4 body = 8, one report.
+        let one = frame_message(&HELLO);
+        assert_eq!(one.len(), REPORT_PAYLOAD);
+        assert_eq!(&one[..4], &4u32.to_le_bytes());
+        assert_eq!(&one[4..8], &HELLO);
+        assert!(
+            one[8..].iter().all(|&b| b == 0),
+            "tail must be zero padding"
+        );
+
+        // 4 + 252 = 256, which needs two reports, not one.
+        let two = frame_message(&[0xab; 252]);
+        assert_eq!(two.len(), 2 * REPORT_PAYLOAD);
+    }
+
+    #[test]
+    fn reassembler_round_trips_a_multi_report_message() {
+        // A full state push is ~241 reports; nothing about this is special
+        // except that it must not be assembled from a single one.
+        let body: Vec<u8> = (0..60_000u32).map(|i| (i % 251) as u8).collect();
+        let wire = frame_message(&body);
+        let mut rx = Reassembler::new();
+        for (n, chunk) in wire.chunks(REPORT_PAYLOAD).enumerate() {
+            rx.push(chunk);
+            if n + 1 < wire.len() / REPORT_PAYLOAD {
+                assert!(rx.take().is_none(), "completed early at report {n}");
+            }
+        }
+        assert_eq!(rx.take().unwrap(), body);
+        assert_eq!(rx.pending(), 0, "padding must not be left behind");
+    }
+
+    /// The protocol has no retransmit and no resynchronisation, so a lost
+    /// report means the message never completes. It must NOT invent one.
+    #[test]
+    fn a_lost_report_yields_nothing_rather_than_a_short_message() {
+        let body: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+        let wire = frame_message(&body);
+        let mut rx = Reassembler::new();
+        for (n, chunk) in wire.chunks(REPORT_PAYLOAD).enumerate() {
+            if n == 2 {
+                continue; // drop one in the middle
+            }
+            rx.push(chunk);
+        }
+        assert!(rx.take().is_none(), "a truncated message must not decode");
+    }
+
+    #[test]
+    fn zero_padding_alone_is_not_a_message() {
+        let mut rx = Reassembler::new();
+        rx.push(&[0u8; REPORT_PAYLOAD]);
+        assert!(rx.take().is_none());
+        assert_eq!(rx.pending(), 0, "padding is discarded, not accumulated");
+    }
+
+    #[test]
+    fn back_to_back_messages_both_come_out() {
+        let mut wire = frame_message(&[1, 2, 3]);
+        wire.extend_from_slice(&frame_message(&[4, 5]));
+        let mut rx = Reassembler::new();
+        rx.push(&wire);
+        assert_eq!(rx.take().unwrap(), vec![1, 2, 3]);
+        assert_eq!(rx.take().unwrap(), vec![4, 5]);
+        assert!(rx.take().is_none());
+    }
+
+    /// Padding must not strand what is queued behind it.
+    ///
+    /// `take()` dropped the padding report and returned `None`, so a complete
+    /// message already sitting after it was not handed over. `Hid::recv` then
+    /// waited on the endpoint for a report that had already arrived, and if it
+    /// was the last of a burst the read timed out and `sync` reported "device
+    /// did not send its state tree" — the string this project treats as the
+    /// panel wedge. One call must return the message.
+    #[test]
+    fn a_message_behind_padding_is_not_stranded() {
+        let mut wire = vec![0u8; REPORT_PAYLOAD];
+        wire.extend_from_slice(&frame_message(&[7, 8, 9]));
+        let mut rx = Reassembler::new();
+        rx.push(&wire);
+        assert_eq!(rx.take().unwrap(), vec![7, 8, 9]);
+        assert!(rx.take().is_none());
+    }
+}
+
+#[cfg(test)]
+mod inert_tests {
+    use super::dsp;
+
+    /// A control that cannot control anything must not be offered as one.
+    #[test]
+    fn nothing_measured_inert_appears_in_the_chain() {
+        for (prop, why) in dsp::INERT {
+            assert!(!why.is_empty(), "{prop} must record what was measured");
+            for (group, params) in dsp::CHAIN {
+                assert!(
+                    !params.contains(prop),
+                    "{prop} is measured inert but still listed under {group}"
+                );
+            }
+        }
+    }
+
+    /// The switch is always the group's first entry — the UI and the CLI both
+    /// rely on it, and pruning the lists is exactly when that could break.
+    #[test]
+    fn every_group_still_leads_with_its_switch() {
+        for (group, params) in dsp::CHAIN {
+            let first = params.first().expect("a group with no parameters");
+            assert!(
+                first.ends_with("On"),
+                "{group} leads with {first}, which is not a switch"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod fader_tests {
+    use super::fader;
+
+    #[test]
+    fn the_measured_table_is_ordered_and_anchored() {
+        let t = fader::TAPER;
+        assert!(
+            t.windows(2).all(|w| w[0].0 < w[1].0),
+            "positions must ascend"
+        );
+        assert_eq!(t[t.len() - 1], (1.0, 0.0), "the top is the 0 dB reference");
+        assert!(
+            t.iter().all(|&(_, db)| db <= 0.0),
+            "nothing is above maximum"
+        );
+    }
+
+    #[test]
+    fn interpolates_between_measured_points_and_refuses_below_them() {
+        assert_eq!(fader::db(1.0), Some(0.0));
+        assert_eq!(fader::db(2.0), Some(0.0), "clamped, not extrapolated");
+        // Halfway between the 0.500 and 0.542 rows.
+        let mid = fader::db(0.521).unwrap();
+        assert!(mid < -10.7 && mid > -11.92, "got {mid}");
+        // Below the lowest measured point there is no honest number.
+        assert!(fader::db(0.0).is_none());
+        assert!(fader::db(0.01).is_none());
+        assert!(fader::db(f64::NAN).is_none());
+    }
+
+    /// The number the GUI puts on its reference mark. MEASURED three times —
+    /// two monitor sweeps 10.8 dB apart and one stream-send sweep.
+    #[test]
+    fn the_vendor_default_sits_six_db_down() {
+        let d = fader::db(fader::DEFAULT_POSITION).unwrap();
+        assert!((d - -5.97).abs() < 0.02, "0.71 measured at {d} dB");
+        assert_eq!(fader::show(fader::DEFAULT_POSITION), "-6.0 dB");
+        assert_eq!(fader::show(1.0), "0.0 dB");
+        assert_eq!(fader::show(0.0), "off");
+    }
+
+    /// The flat spot straddling 0.667..0.750 reproduced in all three sweeps and
+    /// is a real feature of the hardware, not noise. A curve fit would smooth it
+    /// away; this pins that the table has not been "tidied up".
+    #[test]
+    fn the_detent_at_the_default_survives() {
+        let a = fader::db(0.667).unwrap();
+        let b = fader::db(0.750).unwrap();
+        assert!((a - b).abs() < 0.5, "the plateau flattened: {a} vs {b}");
+        let below = fader::db(0.625).unwrap();
+        assert!(below < a - 1.0, "0.625 should be well below the plateau");
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1460,7 +2029,7 @@ mod tests {
             "MEASURED: zeroing raw 196 silences the PC"
         );
         assert_eq!(s[4].monitor, Some(143));
-        assert_eq!(s[4].label(), "USB 1 (PC)");
+        assert_eq!(s[4].label(), "USB (loopback)");
         assert_eq!(
             s[4].strip_number(),
             Some(6),
@@ -1764,7 +2333,24 @@ mod tests {
         assert_eq!(dsp::show("channelPan", 0.5).as_deref(), Some("C"));
         assert_eq!(dsp::show("channelPan", 0.0).as_deref(), Some("L 100%"));
         assert_eq!(dsp::show("channelPan", 1.0).as_deref(), Some("R 100%"));
-        assert_eq!(dsp::to_unit("eqLowQ", 0.5), None, "no calibrated curve");
+        // The Q controls WERE uncalibrated — the vendor app has no Q knob, so
+        // there was no displayed number to fit. They are now measured directly
+        // off the -3 dB bandwidth of a boosted mid bell, so they have a unit.
+        let (q, unit) = dsp::to_unit("eqMidQ", 0.5).expect("Q is measured now");
+        assert_eq!(unit, dsp::Unit::Q);
+        assert!((q - 6.11).abs() < 0.01, "measured Q at half travel: {q}");
+        assert!(
+            dsp::to_unit("eqLowQ", 0.0).unwrap().0 < 1.5,
+            "widest at zero"
+        );
+        assert!(
+            dsp::to_unit("eqHighQ", 1.0).unwrap().0 > 19.0,
+            "narrowest at full"
+        );
+        assert_eq!(dsp::show("eqMidQ", 0.25).as_deref(), Some("Q 2.24"));
+        // Interpolated between measured points, and clamped outside them.
+        let mid = dsp::to_unit("eqMidQ", 0.375).unwrap().0;
+        assert!(mid > 2.24 && mid < 6.11, "interpolates: {mid}");
     }
 
     /// `from_unit` must invert `to_unit` and must refuse what the parameter

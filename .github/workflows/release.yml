@@ -26,17 +26,18 @@ jobs:
   release:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           ref: ${{ github.event.inputs.tag || github.ref }}
 
-      - name: Install Rust with musl target
+      - name: Install Rust with musl and wasm targets
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
           rustup target add "$TARGET"
+          rustup target add wasm32-unknown-unknown
 
-      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools binaryen
 
       - uses: Swatinem/rust-cache@v2
 
@@ -72,6 +73,11 @@ jobs:
           # It cannot talk to a device here, but it must at least start.
           "$bin" --help > /dev/null || true
 
+      # One self-contained HTML file: the Rust codec compiled to WebAssembly and
+      # inlined, so the page needs no server and makes no external request.
+      - name: Build the web GUI
+        run: ./web/build.sh
+
       - name: Package
         id: package
         run: |
@@ -81,12 +87,17 @@ jobs:
           cp "target/$TARGET/release/$BINARY" "dist/$name/"
           cp README.md LICENSE-MIT LICENSE-APACHE "dist/$name/"
           cp -r docs udev kernel packaging "dist/$name/"
+          cp web/dist/streamerx.html "dist/$name/streamerx-web.html"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           ( cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256" )
+          # Also attached on its own: the page is useful without the CLI, and
+          # asking someone to unpack a tarball to open one HTML file is silly.
+          cp web/dist/streamerx.html "dist/streamerx-web-$tag.html"
           echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "web=streamerx-web-$tag.html" >> "$GITHUB_OUTPUT"
 
       - name: Publish the release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ github.event.inputs.tag || github.ref_name }}
           draft: false
@@ -94,6 +105,7 @@ jobs:
           files: |
             dist/${{ steps.package.outputs.name }}.tar.gz
             dist/${{ steps.package.outputs.name }}.tar.gz.sha256
+            dist/${{ steps.package.outputs.web }}
           body: |
             Statically linked `streamerx` for x86_64 Linux — no runtime
             dependencies, no glibc version to match.
@@ -102,6 +114,14 @@ jobs:
             tar xzf ${{ steps.package.outputs.name }}.tar.gz
             install -Dm755 ${{ steps.package.outputs.name }}/streamerx ~/.local/bin/streamerx
             ```
+
+            **`${{ steps.package.outputs.web }}`** is the graphical control
+            surface — one self-contained HTML file, no server, no install.
+            Open it in Chrome, Edge, Brave or Opera on the desktop and click
+            Connect. Firefox and Safari do not implement WebHID and cannot run
+            it. On Linux it needs the same udev rule as the CLI, and without
+            it the browser silently falls back to read-only: the page looks
+            connected while every write fails.
 
             **Before writing to the device, read `docs/kernel-quirk.md`.**
             Touching the front panel while nothing is polling the HID endpoint

@@ -1,6 +1,6 @@
 [package]
 name = "streamerx"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 # 1.70 is where `Option::is_some_and` stabilised, which the CLI uses.
 #
@@ -25,6 +25,26 @@ categories = ["hardware-support", "command-line-utilities", "multimedia::audio"]
 # repo split existed to remove, recreated for whoever unpacks the crate.
 exclude = ["/.github"]
 
+[features]
+default = ["hidraw"]
+# The `/dev/hidraw` transport, and the `Streamer` session built on it. Turning
+# it off leaves the pure half of the crate — the ValueTree codec, `TYPE{n}`
+# addressing, the DSP curves, VoxLab, the profiles — which is what the web GUI
+# compiles to WebAssembly:
+#
+#   cargo rustc --release --target wasm32-unknown-unknown \
+#       --no-default-features --lib --crate-type cdylib
+#
+# `cargo rustc` sets the crate type for that one build rather than adding
+# `cdylib` to `[lib]`, which would make every native and musl build produce a
+# shared object nothing links against.
+#
+# `--crate-type` goes BEFORE any `--` separator: it is a Cargo flag here, not a
+# rustc one. Passed after the separator Cargo still adds its own
+# `--crate-type rlib`, and the build succeeds having produced no .wasm at all.
+# This comment had it on the wrong side; `web/build.sh` has always had it right.
+hidraw = []
+
 [lib]
 name = "streamerx"
 path = "src/lib.rs"
@@ -32,6 +52,9 @@ path = "src/lib.rs"
 [[bin]]
 name = "streamerx"
 path = "src/bin/streamerx.rs"
+# The CLI is the hidraw transport's front end; without it there is no session
+# type for it to drive, and `--no-default-features` would fail to compile it.
+required-features = ["hidraw"]
 
 [profile.release]
 # A single-file CLI with no dependencies: trade compile time for a small,

@@ -1,7 +1,10 @@
 # streamerx
 
-Linux control for the **RØDE Streamer X** — a zero-dependency Rust library and a
-CLI built on it.
+Linux control for the **RØDE Streamer X** — a zero-dependency Rust library, a
+CLI built on it, and a **web GUI that runs on any operating system**: one
+self-contained HTML file, no server and no install, driving the device over
+WebHID from a Chromium-based browser. The library and CLI are Linux; the page is
+not — [jump to it](#web-gui).
 
 The device has no Linux software. Its vendor HID protocol has been reverse
 engineered and is documented here in full, so this crate is one implementation of
@@ -55,6 +58,86 @@ For access without root, install the udev rule and replug:
 $ sudo install -Dm644 udev/60-rode-hidraw.rules /etc/udev/rules.d/
 $ sudo udevadm control --reload
 ```
+
+## Web GUI
+
+There is a graphical control surface: **one self-contained HTML file**, no
+server, no install, no external requests. The protocol codec is this crate's
+own Rust — the ValueTree parser, `TYPE{n}` addressing, the DSP curves, the
+VoxLab expansion and the measured fader taper — compiled to WebAssembly and
+inlined into the page, so the browser and the CLI share one implementation
+rather than two that can disagree.
+
+[![The web GUI: mix presets, the mixer with per-strip stream and monitor faders,
+and the Advanced processing pages with measured response curves](docs/images/web-gui.png)](docs/images/web-gui.png)
+
+Mix presets, the mixer with a stream and a monitor fader per strip, preamp gain
+for the three combo-jack sources, and the full processing chain — every curve
+above is drawn from the measured behaviour of this hardware, not from the
+parameter names. The compressor's shaded region is its real gain reduction, the
+high-pass slope is the measured 24 dB/octave rather than the 12 the vendor app
+prints, and the EQ bell widths come from the measured Q table.
+
+Download `streamerx-web-*.html` from a [release](https://github.com/kovalev-org/streamerx/releases),
+open it, and click **Connect**. Or build it yourself:
+
+```console
+$ ./web/build.sh          # -> web/dist/streamerx.html
+```
+
+It gives you the mixer, the input-source selector, preamp gain with the
+mic/instrument and P48 toggles, the three VoxLab macros, all seven Advanced
+processing pages, the mix presets, button brightness and a factory reset.
+
+### What it requires
+
+| | |
+|---|---|
+| **Browser** | Chromium-based, on the **desktop**: Chrome, Edge, Brave or Opera, version 89 or newer. |
+| **Not supported** | **Firefox** and **Safari** do not implement WebHID and have both declined to. No browser on **iOS** can run it, because they are all WebKit. Chrome on **Android** does not have WebHID yet either. |
+| **Operating system** | **Any.** WebHID is the browser's, not the OS's. Verified on Linux and on Windows 11 (Edge, opened from `file://`). macOS is untested here, but nothing in the page is platform-specific. |
+| **Context** | A secure context — which `file://` is, so a downloaded page just opens. `https://` and `http://localhost` also work. Plain `http://` from another host does not. |
+| **Linux only** | The udev rule, and the `usbhid` quirk. Both below — neither is optional. On Windows and macOS there is nothing to install: their HID stacks grant access on the user's approval and poll the endpoint from plug to unplug. |
+
+### On Linux, two things are required
+
+Only on Linux. Windows and macOS need nothing beyond the browser — the panel
+wedge below is a Linux `usbhid` behaviour, and Windows' HID stack keeps the
+endpoint polled for the device's whole lifetime, which is why the vendor
+application never hits it.
+
+Both are the same requirements the CLI has, but the browser reports failure
+much less clearly, so they are worth stating twice.
+
+**1. The udev rule, or every write silently fails.** Without read-write access
+to `/dev/hidraw*`, Chromium falls back to opening the device **read-only and
+still resolves `open()` successfully** — so the page connects, shows your real
+mixer state, and then every control you touch does nothing. There is no error.
+Install it and replug:
+
+```console
+$ sudo install -Dm644 udev/60-rode-hidraw.rules /etc/udev/rules.d/
+$ sudo udevadm control --reload
+```
+
+**2. The kernel quirk, or closing the tab can wedge the front panel.** A
+browser page cannot hold the HID node open the way a long-running program can:
+closing the tab, navigating away, a renderer crash, or Chrome's Memory Saver
+discarding a background tab all release it — and the discard needs no action
+from you at all. If a physical panel event lands while nothing is polling the
+endpoint, the panel stops responding until a power cycle.
+
+    usbhid.quirks=0x19f7:0x0038:0x400
+
+See **[docs/kernel-quirk.md](docs/kernel-quirk.md)**. The CLI checks for the
+quirk and warns; **the web page cannot** — it has no way to read
+`/sys/module/usbhid/parameters/quirks` — so it is on you to have applied it.
+
+### What it does not do
+
+It cannot press the mic-mute button, drive the SMART pads, or touch anything on
+the device's video half. Those are CLI or unimplemented territory; see
+[Status and scope](#status-and-scope).
 
 ## Commands
 
@@ -258,6 +341,7 @@ session.
 | **[addressing.md](docs/addressing.md)** | how to name a node, and why raw indices are a trap |
 | **[kernel-quirk.md](docs/kernel-quirk.md)** | the panel wedge, and the fix |
 | **[dsp.md](docs/dsp.md)** | every DSP parameter mapped to its real unit |
+| **[fader.md](docs/fader.md)** | the measured mixer taper, and why 0.71 is −6 dB |
 | **[voxlab.md](docs/voxlab.md)** | what Depth, Sparkle and Punch actually change |
 | **[hazards.md](docs/hazards.md)** | the ways this device will mislead you |
 
@@ -289,7 +373,10 @@ Tested against **firmware 1.2.1** on a Streamer X. The tree schema is shared wit
 larger RØDECaster models, so much of this may apply to them, but none of it has
 been tested on one.
 
-CLI only. No GUI is planned.
+Two front ends: the CLI, and the [web GUI](#web-gui) — a single HTML file that
+works on any OS with a Chromium-based browser. Both sit on the same library, and
+the page compiles that library to WebAssembly rather than reimplementing the
+protocol, so the two cannot drift apart. No native desktop GUI is planned.
 
 ## Contributing
 

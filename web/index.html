@@ -1355,12 +1355,20 @@ function eqGraph(P) {
   const qEnd = (t) => withStr("eqMidQ", (p, n) => wasm.sx_dsp_real(p, n, t));
   const qOf = (k) => (P[k] && P[k].real != null ? P[k].real : qEnd(0));
 
+  // `eqOn` is deliberately NOT consulted. Every other graph on the page draws
+  // its curve from the parameters alone and lets the card's fade say whether
+  // the block is switched in — hpfGraph, compGraph, gateGraph and deesserGraph
+  // never look at their own switch. The EQ used to, so switching it out
+  // flattened the curve to a line and you lost sight of the shape you were
+  // editing, which no other block does.
+  //
+  // The three BAND switches are still honoured: they are not the block's
+  // bypass, they select which bands make up the response, and a band that is
+  // off genuinely contributes nothing to the curve being drawn.
   const stages = [];
-  if (on("eqOn") !== false) {
-    if (on("eqLowOn")) stages.push(lowShelf(re("eqLowShelf", 100), re("eqLowGain", 0), qOf("eqLowQ")));
-    if (on("eqMidOn")) stages.push(peaking(re("eqMidBell", 1000), re("eqMidGain", 0), qOf("eqMidQ")));
-    if (on("eqHighOn")) stages.push(peaking(re("eqHighBell", 6000), re("eqHighGain", 0), qOf("eqHighQ")));
-  }
+  if (on("eqLowOn")) stages.push(lowShelf(re("eqLowShelf", 100), re("eqLowGain", 0), qOf("eqLowQ")));
+  if (on("eqMidOn")) stages.push(peaking(re("eqMidBell", 1000), re("eqMidGain", 0), qOf("eqMidQ")));
+  if (on("eqHighOn")) stages.push(peaking(re("eqHighBell", 6000), re("eqHighGain", 0), qOf("eqHighQ")));
   // The high-pass is deliberately NOT folded in: each panel's graph shows what
   // THAT block does and nothing else, or turning an HPF knob appears to change
   // the equaliser.

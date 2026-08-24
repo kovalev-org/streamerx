@@ -111,12 +111,20 @@ jobs:
         run: ./web/build.sh
 
       # The whole point of the artefact is that it needs nothing but a browser.
+      #
+      # What must not appear is anything the page FETCHES: a script or image
+      # `src`, a stylesheet or font `<link href>`, a CSS `@import`, a worker.
+      # A plain `<a href="https://...">` is not one of those — it is somewhere
+      # the reader can click, and the page still runs with no network at all.
+      # The pattern used to match any `href="http`, so adding a link to the
+      # repository in the header failed this check.
       - name: Check it is self-contained
         run: |
           page=web/dist/streamerx.html
-          if grep -qE 'src="https?://|href="https?://|@import|importScripts' "$page"; then
-            echo "::error::the page references something external"
-            grep -nE 'src="https?://|href="https?://|@import|importScripts' "$page"
+          external='src="https?://|<link[^>]*href="https?://|@import|importScripts|fetch\("https?://'
+          if grep -qE "$external" "$page"; then
+            echo "::error::the page fetches something external"
+            grep -nE "$external" "$page"
             exit 1
           fi
           bytes=$(stat -c%s "$page")

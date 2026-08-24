@@ -35,9 +35,25 @@ cargo rustc --release --target "$target" --no-default-features --lib --crate-typ
 [ -f "$wasm" ] || { echo "error: $wasm was not produced" >&2; exit 1; }
 raw=$(stat -c%s "$wasm" 2>/dev/null || stat -f%z "$wasm")
 
+# `-all` enables every wasm feature rather than naming them one at a time.
+# It used to pass only `--enable-bulk-memory`, and rustc emits more than that:
+# an older wasm-opt then failed validation with "all used features should be
+# allowed". Because the call was chained with `&&`, the failure was swallowed,
+# the `mv` was skipped, and the UNOPTIMISED module shipped — silently, after
+# the "==> wasm-opt -Oz" line had already been printed. CI did that for the
+# whole of v0.2.0: 37 KB of avoidable base64 in the released page.
+#
+# So: a wasm-opt that is present and FAILS is now a hard error. Absent is fine
+# (a contributor without binaryen still gets a working page, just larger) — but
+# a broken optimiser means a broken toolchain, and that must not be quiet.
 if command -v wasm-opt >/dev/null 2>&1; then
-  echo "==> wasm-opt -Oz"
-  wasm-opt -Oz --enable-bulk-memory "$wasm" -o "$wasm.opt" && mv "$wasm.opt" "$wasm"
+  echo "==> wasm-opt -Oz -all"
+  if ! wasm-opt -Oz -all "$wasm" -o "$wasm.opt"; then
+    echo "error: wasm-opt failed — refusing to ship an unoptimised page silently" >&2
+    echo "       (binaryen $(wasm-opt --version 2>&1 | head -1) may be too old)" >&2
+    exit 1
+  fi
+  mv "$wasm.opt" "$wasm"
 else
   echo "==> wasm-opt not found, shipping unoptimised (install binaryen to shrink)"
 fi

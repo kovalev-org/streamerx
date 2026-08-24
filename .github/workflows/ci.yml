@@ -176,11 +176,13 @@ jobs:
       # Pages serves index.html for a directory; the artefact is streamerx.html.
       - run: mv site/streamerx.html site/index.html
 
-      # `enablement` turns Pages on the first time this runs, so the deploy does
-      # not depend on someone having ticked a box in the repo settings.
+      # No `enablement: true` here. It looks like it would save enabling Pages
+      # by hand, but GITHUB_TOKEN cannot create a Pages site on this repository
+      # — the API answers "Resource not accessible by integration" and the job
+      # fails. Pages is enabled once, out of band, with build_type=workflow:
+      #
+      #     gh api -X POST repos/OWNER/REPO/pages -f build_type=workflow
       - uses: actions/configure-pages@v5
-        with:
-          enablement: true
       - uses: actions/upload-pages-artifact@v3
         with:
           path: site

@@ -57,6 +57,12 @@ button.ghost:hover:not(:disabled) { border-color:var(--accent); color:var(--acce
 button.danger { background:var(--bad); border-color:var(--bad); color:#fff; }
 button.icon { padding:8px; width:38px; height:38px; display:grid; place-items:center; }
 button:disabled { opacity:.4; cursor:default; }
+/* The repo link wears the ghost icon button's clothes. It is an <a>, so none of
+   the `button.*` rules above reach it and the box has to be restated. */
+a.iconlink { box-sizing:border-box; width:38px; height:38px; padding:8px;
+             display:grid; place-items:center; border-radius:8px;
+             border:1px solid var(--line); color:var(--fg); background:transparent; }
+a.iconlink:hover { border-color:var(--accent); color:var(--accent); }
 
 .panel { background:var(--panel); border:1px solid var(--line); border-radius:var(--r);
          padding:16px 18px; margin-bottom:14px; }
@@ -144,8 +150,18 @@ button:disabled { opacity:.4; cursor:default; }
    selects later siblings. The bypass warning could not appear at all. */
 /* Two columns, as asked. `minmax(0,1fr)` rather than auto-fit: auto-fit packs
    a third column in on a wide screen. */
-.groups { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:14px; }
-@media (max-width:820px) { .groups { grid-template-columns:1fr; } }
+/* FOUR columns, so a card can be a half of the row (the default), the whole
+   row (the EQ, which is nine knobs), or a quarter (the two APHEX effects,
+   which are two knobs each and were sharing one card). */
+.groups { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:14px; }
+.group { grid-column:span 2; }
+.group.quarter { grid-column:span 1; }
+/* A quarter of a narrow window is too narrow for a knob and its reading. */
+@media (max-width:1100px) { .group.quarter { grid-column:span 2; } }
+@media (max-width:820px) {
+  .groups { grid-template-columns:1fr; }
+  .group, .group.wide, .group.quarter { grid-column:1/-1; }
+}
 .group { border:1px solid var(--line); border-radius:var(--r); padding:12px 14px; }
 .group h3 { margin:0 0 10px; font-size:14px; font-weight:650; display:flex;
             align-items:center; gap:9px; }
@@ -260,6 +276,13 @@ input[type=text] { font:inherit; padding:8px 10px; border-radius:7px; border:1px
     </svg>
   </button>
   <button id="connect">Connect</button>
+  <a id="repo" class="iconlink" href="https://github.com/kovalev-org/streamerx"
+     target="_blank" rel="noopener noreferrer"
+     title="Source on GitHub" aria-label="Source on GitHub">
+    <svg width="18" height="18" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+      <path d="M8 0c4.42 0 8 3.58 8 8a8.013 8.013 0 0 1-5.45 7.59c-.4.08-.55-.17-.55-.38 0-.27.01-1.13.01-2.2 0-.75-.25-1.23-.54-1.48 1.78-.2 3.65-.88 3.65-3.95 0-.88-.31-1.59-.82-2.15.08-.2.36-1.02-.08-2.12 0 0-.67-.22-2.2.82-.64-.18-1.32-.27-2-.27-.68 0-1.36.09-2 .27-1.53-1.03-2.2-.82-2.2-.82-.44 1.1-.16 1.92-.08 2.12-.51.56-.82 1.28-.82 2.15 0 3.06 1.86 3.75 3.64 3.95-.23.2-.44.55-.51 1.07-.46.21-1.61.55-2.33-.66-.15-.24-.6-.83-1.23-.82-.67.01-.27.38.01.53.34.19.73.9.82 1.13.16.45.68 1.31 2.69.94 0 .67.01 1.3.01 1.49 0 .21-.15.45-.55.38A7.995 7.995 0 0 1 0 8c0-4.42 3.58-8 8-8Z"/>
+    </svg>
+  </a>
 </header>
 
 <section id="gate" class="panel">
@@ -1641,8 +1664,17 @@ const GROUP_TITLE = {
   "noise gate": "Noise Gate",
   "compressor": "Compressor",
   "EQ": "EQ",
-  "aphex": "APHEX",
   "pan": "Pan",
+  // No "aphex" entry: that group is split into Exciter and Big Bottom before
+  // it reaches here, and those names are already display names.
+};
+
+// How wide a card sits in the four-column grid. Anything absent is a half of
+// the row, which is most of them. One table rather than a class added at each
+// render site, so the widths can be read off in one place.
+const GROUP_SPAN = {
+  "EQ": "wide",        // nine knobs in three bands
+  "pan": "quarter",    // one knob
 };
 
 // Which groups get a response curve, and which curve.
@@ -1689,8 +1721,37 @@ function renderGroups(ch) {
   const P = {};
   for (const g of ch.chain) for (const p of g.params) P[p.prop] = p;
 
+  // APHEX is ONE firmware group carrying TWO unrelated effects — an Aural
+  // Exciter (aphexAE*) and Big Bottom (aphexBB*). Shown as one card you cannot
+  // reset one without resetting the other, so it is split for display. Each
+  // half keeps the group's switch, because the device has exactly one:
+  // `aphexOn`, verified against a pristine dump — there is no aphexAEOn or
+  // aphexBBOn to bind to, so the two cannot be bypassed independently.
+  const SPLIT = {
+    aphex: [
+      ["Exciter", "aphexAE"],
+      ["Big Bottom", "aphexBB"],
+    ],
+  };
+  const panels = [];
   for (const g of ch.chain) {
+    const split = SPLIT[g.name];
+    if (!split) { panels.push(g); continue; }
+    for (const [name, prefix] of split) {
+      panels.push({
+        ...g,
+        name,
+        css: "quarter",
+        sharedSwitch: split.map(([n]) => n).join(" and "),
+        params: g.params.filter((p) => p.prop === g.switch || p.prop.startsWith(prefix)),
+      });
+    }
+  }
+
+  for (const g of panels) {
     const card = el("div", "group");
+    const span = g.css || GROUP_SPAN[g.name];
+    if (span) card.classList.add(span);
 
     const h = el("h3");
     const sw = el("span", "sw");
@@ -1698,7 +1759,12 @@ function renderGroups(ch) {
     if (on && on.kind === "bool") {
       sw.setAttribute("role", "button");
       sw.setAttribute("aria-pressed", String(on.on));
-      sw.title = `switch the ${GROUP_TITLE[g.name] || g.name} in or out`;
+      // Say so when one switch serves two panels, rather than letting it look
+      // like this card's own bypass and surprising you when the other dims too.
+      sw.title = g.sharedSwitch
+        ? `switches ${g.sharedSwitch} together — the device has one APHEX ` +
+          `bypass (aphexOn) and no separate switch per effect`
+        : `switch the ${GROUP_TITLE[g.name] || g.name} in or out`;
       sw.onclick = async () => { await setChanBool(ch.inputId, g.switch, !on.on); resync(); };
       h.appendChild(sw);
     }
@@ -1756,7 +1822,7 @@ function renderGroups(ch) {
     // The EQ reads as three bands, so it is laid out as three: one column each
     // for low, mid and high, with that band's controls stacked in it.
     if (g.name === "EQ") {
-      card.classList.add("wide");
+      // Its full-row width comes from GROUP_SPAN, not from here.
       const cols = el("div", "eqbands");
       for (const [band, pretty, freqProp] of [["Low", "Low", "eqLowShelf"],
                                               ["Mid", "Mid", "eqMidBell"],

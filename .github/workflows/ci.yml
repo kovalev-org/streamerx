@@ -131,3 +131,50 @@ jobs:
           name: streamerx-web
           path: web/dist/streamerx.html
           if-no-files-found: error
+
+  # Serve that same page at https://kovalev-org.github.io/streamerx/.
+  #
+  # WebHID needs a secure context, which https:// satisfies, and GitHub Pages
+  # sends no Content-Security-Policy or Permissions-Policy that would disable
+  # it — so the hosted page can drive the device exactly as the downloaded one
+  # does. On Linux the udev rule and the usbhid quirk are still required; where
+  # the HTML came from does not change that.
+  #
+  # This reuses the artefact `web` just built rather than compiling the wasm a
+  # second time, so what is served is byte-identical to what was checked.
+  pages:
+    name: publish to GitHub Pages
+    needs: web
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    # Never let two deploys race; queue instead of cancelling, so the last
+    # push to main is the one that ends up live.
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: streamerx-web
+          path: site
+
+      # Pages serves index.html for a directory; the artefact is streamerx.html.
+      - run: mv site/streamerx.html site/index.html
+
+      # `enablement` turns Pages on the first time this runs, so the deploy does
+      # not depend on someone having ticked a box in the repo settings.
+      - uses: actions/configure-pages@v5
+        with:
+          enablement: true
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+      - id: deploy
+        uses: actions/deploy-pages@v4

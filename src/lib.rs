@@ -24,23 +24,52 @@
 //!
 //! # Subscribing to changes
 //!
-//! The device pushes every change it makes for itself — a gain knob turned, the
-//! mute button pressed, the ten parameters it derives from a VoxLab dial. Hold
-//! one [`Streamer`] open and pump it; each call returns the events it applied
-//! and leaves [`Streamer::tree`] current, so a monitor never re-reads the whole
-//! tree:
+//! The device pushes every change **it** makes for itself — a gain knob turned,
+//! the mute button pressed, the ten parameters it derives from a VoxLab dial.
+//! Hold one [`Streamer`] open and pump it; each call returns the events it
+//! applied and leaves [`Streamer::tree`] current.
+//!
+//! What the device does **not** push is a write made by anyone else, including
+//! you. MEASURED 2026-09-01: a session held open across two
+//! `channelBypassProcessing` writes from a second process received four full
+//! trees and not one [`Event::Property`]. Those four were only the trees the
+//! *writing* process's own HELLOs caused, which `usbhid` hands to every open
+//! `hidraw` reader — an accident of the Linux stack, not notification. Do not
+//! build on it: a program that holds one long session, as the vendor
+//! application does, never produces them.
+//!
+//! So pumping tracks the **hardware**, not the device's state. A monitor that
+//! must also see the vendor app, another process or a second tab has to ask,
+//! by calling [`Streamer::sync`] on a timer — it folds into the same cache, and
+//! [`Node`] is [`PartialEq`], so comparing against the tree you already held is
+//! how you find out whether anything moved. A HELLO and the ~62 KB tree that
+//! answers it measure about 180 ms, which is what sets a sensible interval;
+//! the web GUI re-reads every two seconds.
+//!
+//! Pumping this often is safe — see the note on holding the handle open below.
 //!
 //! ```no_run
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
-//! use std::time::Duration;
+//! use std::time::{Duration, Instant};
 //! use streamerx::{Event, Streamer};
 //! let mut dev = Streamer::open_default()?;
-//! dev.sync()?;
+//! let mut known = dev.sync()?;
+//! let mut last_read = Instant::now();
 //! loop {
+//!     // Changes the device originates arrive on their own.
 //!     for ev in dev.pump_collect(Duration::from_millis(200))? {
 //!         if let Event::Property { path, prop, value } = ev {
 //!             println!("{path:?} {prop} = {}", value.to_json());
 //!         }
+//!     }
+//!     // Changes anyone else makes do not, so re-read for them.
+//!     if last_read.elapsed() >= Duration::from_secs(2) {
+//!         let fresh = dev.sync()?;
+//!         if fresh != known {
+//!             println!("changed underneath us");
+//!             known = fresh;
+//!         }
+//!         last_read = Instant::now();
 //!     }
 //! }
 //! # }
@@ -251,6 +280,12 @@ impl Streamer {
     }
 
     /// Open a session and read the device's whole configuration tree.
+    ///
+    /// Also the way to catch up with a change nobody told you about: the device
+    /// pushes only what it does for itself, so this is what a monitor calls on a
+    /// timer to see writes from the vendor app or another process. It replaces
+    /// [`Streamer::tree`], and the returned [`Node`] compares with [`PartialEq`]
+    /// against the one you were holding. Costs a HELLO and ~62 KB, about 180 ms.
     pub fn sync(&mut self) -> io::Result<Node> {
         self.hid.drain(Duration::from_millis(50));
         self.hid.send(&HELLO)?;
@@ -341,8 +376,15 @@ impl Streamer {
     /// **This is the subscription API.** Hold a [`Streamer`] open and call it in
     /// a loop: every device-originated change — a knob turn, a mute press, each
     /// parameter the firmware derives for itself — arrives as an [`Event`] with
-    /// [`Streamer::tree`] already updated to match, so a monitor never asks for
-    /// the whole tree again. See the crate docs for a worked loop.
+    /// [`Streamer::tree`] already updated to match.
+    ///
+    /// *Device-originated* is the whole of it, and it is narrower than it
+    /// sounds. A property written by another program — the vendor application,
+    /// another process, another tab — produces no event here; the device
+    /// notifies nobody of a host write. Pumping alone will therefore drift out
+    /// of date, silently, and the cache will look authoritative while it does.
+    /// Pair it with a periodic [`Streamer::sync`] if anything else can write.
+    /// See the crate docs for a worked loop.
     pub fn pump_collect(&mut self, budget: Duration) -> io::Result<Vec<Event>> {
         let deadline = std::time::Instant::now() + budget;
         let mut evs = Vec::new();

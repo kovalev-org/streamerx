@@ -442,17 +442,14 @@ const svgEl = (n, a) => { const e = document.createElementNS(NS, n);
   for (const k in a) e.setAttribute(k, a[k]); return e; };
 
 let wasm = null, device = null, model = null;
-// Basic/Advanced survives a reload. It is how someone is working, not transient
-// view state, and being dropped back to Basic after every refresh loses the
-// panel you were in the middle of setting up. Guarded like the theme: a private
-// window or blocked site data throws on access rather than returning null.
-let mode = (() => {
-  try {
-    const m = localStorage.getItem("sx.mode");
-    if (m === "advanced" || m === "basic") return m;
-  } catch (_) {}
-  return "basic";
-})();
+// Basic/Advanced is NOT a view preference. It is `channelAdvancedProcessing` on
+// the device, per input, and it changes what the hardware does: with it off the
+// device expands the three VoxLab dials into the ten parameters itself, and with
+// it on the dials are inert and the parameters are whatever was last written.
+// This used to be a page-local `mode` in localStorage, which meant the page
+// could sit on "Basic" — showing three dials and the line "the device derives,
+// from these three dials" — while the device was in Advanced and deriving
+// nothing. It read as a claim about the hardware and was not one.
 
 function log(msg, cls) {
   const p = $("#log");
@@ -515,13 +512,15 @@ function onInputReport(e) {
 // wedge. The old tree stays live throughout — `sx_rx_clear` drops only a
 // half-arrived message — so writes keep working while a re-read is in flight.
 let syncing = false;
-async function sync() {
+// `quiet` is for the background poll below: same round trip, but it must not
+// flicker the status pill twice a second when nothing is wrong.
+async function sync(quiet = false) {
   if (syncing) return false;
   syncing = true;
   try {
     wasm.sx_rx_clear();
     const gen0 = wasm.sx_tree_gen();
-    status("syncing…");
+    if (!quiet) status("syncing…");
     await emit(wasm.sx_frame_hello());
     const t0 = performance.now();
     while (performance.now() - t0 < 6000) {
@@ -534,10 +533,55 @@ async function sync() {
   } finally { syncing = false; }
 }
 
+/* The page is not the only thing that writes to this device. The vendor app,
+   the CLI and the front panel all change it underneath us, and MEASURED
+   2026-09-01: none of that arrives as a notification. A `streamerx watch`
+   session held open across an external `channelBypassProcessing` write logged
+   four `<full state>` pushes and ZERO property events — the four trees were the
+   ones the writing program's own HELLOs broadcast, not change notification.
+   (Positive control: those four prove the watching session's receive path was
+   live throughout, so a property push would have been seen.) The device pushes
+   what IT changes — a panel event, the VoxLab expansion — and nothing else.
+
+   So to follow an external change the page has to ask. It re-reads on a timer;
+   `refresh()` drops a tree identical to the one it already has before touching
+   the DOM, so a poll that finds nothing new costs a HELLO and a string compare.
+   Skipped while a drag is in flight (a fresh tree mid-drag would yank the value
+   out from under the finger) and while the tab is hidden — with an immediate
+   catch-up read when it comes back.
+
+   The interval is a cost decision, not a magic number: a HELLO and the ~62 KB
+   tree that answers it MEASURED 180 ms end to end, so two seconds spends about
+   9% of the vendor interrupt endpoint to notice an external change within two.
+   Raise it if that ever needs to come down; nothing else depends on the value.
+
+   HELLOing this often is safe. The old "HELLO budget" rule was withdrawn — what
+   wedges the panel is a physical event arriving at an endpoint nothing is
+   polling, and this page holds its HID handle open for its whole life. */
+const POLL_MS = 2000;
+let pollTimer = null;
+function stopPolling() { clearInterval(pollTimer); pollTimer = null; }
+function startPolling() {
+  stopPolling();
+  pollTimer = setInterval(async () => {
+    // `syncing` is checked here rather than relying on sync()'s own guard,
+    // which reports a busy call as failure and would stop the poll for good.
+    if (document.hidden || interacting || syncing || !device) return;
+    if (!(await sync(true))) {
+      stopPolling();
+      log("stopped polling for external changes — reconnect to resume", "err");
+    }
+  }, POLL_MS);
+}
+
 // Re-render from the wasm's cached tree. No device I/O: every write we make is
-// applied to that cache as it is framed, and everything the device changes on
-// its own arrives as a push. Re-reading the whole tree is for reconnects.
-let interacting = 0, renderPending = false;
+// applied to that cache as it is framed, and what the device changes ON ITS OWN
+// — a panel event, the VoxLab expansion — arrives as a push.
+//
+// What does NOT arrive is anything ANOTHER program writes; the device notifies
+// nobody of a host write. That is what the poll above is for, and this comment
+// used to claim the opposite.
+let interacting = 0, renderPending = false, lastModelJson = null;
 // The numeric half of a DSP reading, formatted by the wasm so the curves have
 // exactly one implementation. The unit goes under it inside the knob.
 function dspNumber(prop, v) {
@@ -559,7 +603,14 @@ function refresh() {
   // model is rebuilt once, on release, by release() calling back in here.
   if (interacting) { renderPending = true; return; }
   if (wasm.sx_model_json() < 0) { log(outText(), "err"); return; }
-  model = JSON.parse(outText());
+  const json = outText();
+  // A tree that says exactly what the last one said cannot change the page, so
+  // skip the parse and the whole DOM rebuild. This is what makes the background
+  // poll free, and it also collapses the burst the device sends back after a
+  // VoxLab write — ten pushes that converge on one model.
+  if (json === lastModelJson) return;
+  lastModelJson = json;
+  model = JSON.parse(json);
   render();
 }
 function grab() { interacting++; }
@@ -886,7 +937,13 @@ async function attach(dev) {
   device.addEventListener("inputreport", onInputReport);
   $("#connect").classList.add("hidden");
   $("#gear").classList.remove("hidden");
-  if (await sync()) { $("#gate").classList.add("hidden"); $("#app").classList.remove("hidden"); }
+  // A reconnect must repaint even if the device came back saying exactly what
+  // it said before, so the dedup in refresh() cannot suppress the first render.
+  lastModelJson = null;
+  if (await sync()) {
+    $("#gate").classList.add("hidden"); $("#app").classList.remove("hidden");
+    startPolling();
+  }
 }
 
 async function connect() {
@@ -1180,6 +1237,28 @@ function renderMixer() {
   }
 }
 
+/**
+ * Write `channelAdvancedProcessing`. One direction of this is destructive and
+ * the other is not: turning Advanced OFF makes the device recompute all ten
+ * parameters from the three dials, so a chain tuned by hand is gone and there
+ * is no undo. The vendor app warns about it and so does the CLI; a segmented
+ * control that silently wiped ten measured values on a stray click would not.
+ */
+async function setAdvanced(ch, on) {
+  if (on === !!ch.advanced) return;
+  if (!on && !confirm(
+      "Switch Advanced off?\n\n" +
+      "The device will recompute all ten processing parameters from the three " +
+      "Depth / Sparkle / Punch dials. Anything tuned by hand in Advanced is " +
+      "discarded, and there is no undo.")) {
+    log("left Advanced on — the ten parameters were not touched");
+    return;
+  }
+  if (!on) log("Advanced off — the device is re-deriving the ten parameters from the dials");
+  await setChanBool(ch.inputId, "channelAdvancedProcessing", on);
+  resync();
+}
+
 function renderChannel() {
   const ch = model.inputs.find(i => i.inputId === model.selected) || model.inputs[0];
   if (!ch) return;
@@ -1198,10 +1277,20 @@ function renderChannel() {
   $("#procwrap").classList.toggle("bypassed", !!ch.bypassed);
   $("#bypassnote").classList.toggle("hidden", !ch.bypassed);
 
-  const wantAdvanced = mode === "advanced";
+  // Straight off the device, per input: mic, headset and wireless each carry
+  // their own `channelAdvancedProcessing`, so switching source switches the
+  // panel with it.
+  const wantAdvanced = !!ch.advanced;
   $("#basic").classList.toggle("hidden", wantAdvanced);
   $("#advanced").classList.toggle("hidden", !wantAdvanced);
-  for (const b of $("#modesel").children) b.setAttribute("aria-pressed", String(b.dataset.mode === mode));
+  for (const b of $("#modesel").children) {
+    const isAdv = b.dataset.mode === "advanced";
+    b.setAttribute("aria-pressed", String(isAdv === wantAdvanced));
+    b.title = isAdv
+      ? "Advanced: edit the ten parameters directly. The three dials go inert — the device stops expanding them."
+      : "Basic: the device expands three dials into the ten parameters itself. Switching back to it DISCARDS the ten.";
+    b.onclick = () => setAdvanced(ch, isAdv);
+  }
   if (wantAdvanced) renderGroups(ch); else renderKnobs(ch);
 }
 
@@ -2010,11 +2099,6 @@ function cycleTheme() {
   let saved = null;
   try { saved = localStorage.getItem("sx.theme"); } catch (_) {}
   applyTheme(saved);
-  // The markup hard-codes Basic as pressed; if a mode was restored, say so
-  // before the first renderChannel() rather than flashing the wrong one.
-  for (const b of $("#modesel").children) {
-    b.setAttribute("aria-pressed", String(b.dataset.mode === mode));
-  }
   $("#theme").onclick = cycleTheme;
   // Re-read rather than closing over boot-time `saved`: otherwise picking a
   // theme and then changing the OS theme would snap the page back to following
@@ -2033,12 +2117,17 @@ function cycleTheme() {
 
   DEFAULT_MARK = wasm.sx_fader_default();
   $("#connect").onclick = connect;
-  for (const b of $("#modesel").children) b.onclick = () => {
-    mode = b.dataset.mode;
-    try { localStorage.setItem("sx.mode", mode); } catch (_) {}
-    renderChannel();
-  };
+  // The Basic/Advanced buttons are wired in renderChannel(): what they write
+  // depends on which input is selected. They are unreachable before then —
+  // the whole panel stays hidden until a device has answered.
   wireSettings();
+
+  // Coming back to a hidden tab: read once immediately rather than waiting out
+  // a poll interval, so what is on screen is never stale at the moment it is
+  // looked at.
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && device && pollTimer && !syncing && !interacting) sync(true);
+  });
 
   // A previously granted device needs no chooser and no gesture, so a reload
   // (including the dev server's hot reload) re-attaches by itself.
@@ -2054,6 +2143,7 @@ function cycleTheme() {
 
   navigator.hid.addEventListener("disconnect", (e) => {
     if (device && e.device === device) {
+      stopPolling();
       status("device gone", "down"); log("device disconnected", "err");
       $("#app").classList.add("hidden"); $("#gate").classList.remove("hidden");
       $("#connect").classList.remove("hidden");

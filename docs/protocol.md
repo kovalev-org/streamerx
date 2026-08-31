@@ -110,6 +110,41 @@ emits one `0x01` message carrying that path, the property name
 then opens a fresh session, reads the property, and fails loudly if it does not
 match.
 
+## Change notification, and its limit
+
+The device pushes a `0x01` message whenever it changes something **itself**: a
+front-panel encoder turned, a mute button pressed, each of the ten parameters
+the firmware derives when a VoxLab dial moves. Hold a session open and read the
+interrupt-IN endpoint and those arrive unprompted.
+
+It does not push anything when a **host** writes — not to the writer, and not to
+any other session. MEASURED 2026-09-01: a `streamerx watch` session was held
+open while a second process wrote `channelBypassProcessing` twice. The watcher
+logged four `0x02` full trees and **zero** `0x01` property messages.
+
+Those four trees were not notification. Each `streamerx` command sends its own
+HELLO — one to read, one to verify the read-back — and on Linux `usbhid`
+delivers an input report to every process that has the `hidraw` node open, so
+the watcher received copies of trees it never asked for. A program that holds
+one long session, which is what the vendor application does, produces none of
+them. Do not build on the broadcast.
+
+> The positive control matters here, because the finding is a null. Those four
+> trees arrived *through the watching session's own receive path*, during the
+> window, so that path was demonstrably live and a property push would have been
+> seen. `watch` does print property events; it had nothing to print.
+
+The consequence for anything long-running: **a subscription tracks the hardware,
+not the device's state.** To see a write made by the vendor application, another
+process or a second browser tab, re-read the tree on a timer and compare. A
+HELLO and the ~62 KB tree that answers it measure about 180 ms, which is what
+sets a sensible interval — the web GUI re-reads every two seconds.
+
+Re-reading this often does not endanger the front panel. The hazard in
+[kernel-quirk.md](kernel-quirk.md) is a physical event landing on an endpoint no
+process is polling; a program looping on a HELLO is by definition holding the
+node open, which is the condition that makes it safe.
+
 ## What is not decoded
 
 - The meaning of the four HELLO bytes.

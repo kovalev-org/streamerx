@@ -17,7 +17,7 @@ USAGE:
     streamerx map                        one line per root child (index -> type)
     streamerx get <path> [prop]          read a node or a single property
     streamerx set <path> <prop> <value>  write one property
-    streamerx watch [seconds]            print state changes as they arrive
+    streamerx watch [seconds]            print the changes the device originates
     streamerx batch                      read `PATH PROP VALUE` lines from stdin
     streamerx link INPUTID [on|off]      unlink to make the monitor fader live
     streamerx mute INPUTID [on|off]      mute in the headphones only
@@ -965,6 +965,11 @@ fader and follows the stream send.\n       Unlink it first:  streamerx link {inp
             let mut dev = Streamer::open_default()?;
             dev.sync()?;
             println!("watching for {secs}s …");
+            // Say what this can and cannot see, so a silent window is not read
+            // as "my other program's write did not land". The device pushes only
+            // what it does for itself; a host write produces nothing at all.
+            println!("(front-panel and firmware-derived changes only — the device");
+            println!(" does not announce writes made by this or any other program)");
             let end = std::time::Instant::now() + Duration::from_secs(secs);
             while std::time::Instant::now() < end {
                 match dev.poll(Duration::from_millis(500))? {

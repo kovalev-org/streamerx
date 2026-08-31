@@ -36,6 +36,11 @@ It gives you the mixer, the input-source selector, preamp gain with the
 mic/instrument and P48 toggles, the three VoxLab macros, all seven Advanced
 processing pages, the mix presets, button brightness and a factory reset.
 
+It shows the device rather than its own idea of it. Change something from the
+CLI, the vendor application or the front panel and the page follows within a
+couple of seconds — the device notifies nobody of a write, so the page re-reads
+on a timer rather than assuming it is the only thing writing.
+
 The protocol codec is this crate's own Rust — the ValueTree parser, `TYPE{n}`
 addressing, the DSP curves, the VoxLab expansion and the measured fader taper —
 compiled to WebAssembly and inlined into the page. The browser and the CLI share
@@ -164,7 +169,7 @@ Three conventions run through the whole table:
 | `streamerx list` | Enumerate RØDE HID nodes and show which one will be used. Run this first if nothing else works. | — |
 | `streamerx info` | Firmware version, serial, mixer build, button brightness, tree health. | — |
 | `streamerx mixer` | The strip table: channel, input id, source name, and both faders. The map you need for every other mixer command. | — |
-| `streamerx watch 60` | Print state changes as they arrive, including ones you cause on the front panel. Also holds the HID endpoint open while it runs. | seconds, default `30` |
+| `streamerx watch 60` | Print the changes the device originates — the front panel, and what the firmware derives for itself. It will not show a write made by another program; the device announces those to nobody. Also holds the HID endpoint open while it runs. | seconds, default `30` |
 | `streamerx dump > before.json` | The device's entire state tree as JSON. Do this before anything destructive. | — |
 | `streamerx map` | One line per root child, plus the table-width check. | — |
 | `streamerx get 'CHANNEL{0}' hpfFrequency` | Read one node, or one property of it. | a path, optional property |
@@ -324,7 +329,14 @@ for ev in dev.pump_collect(Duration::from_millis(200))? {
         println!("{path:?} {prop} = {}", value.to_json());
     }
 }
+
+// It pushes nothing when SOMEONE ELSE writes. Call sync() on a timer for that;
+// `Node` is `PartialEq`, so comparing tells you whether anything moved.
 ```
+
+That second comment is the part to read twice. Pumping tracks the hardware, not
+the device's state, and the cache looks authoritative either way. If the vendor
+application or another process can write while your program runs, re-read.
 
 Holding a `Streamer` keeps one HID session open for its lifetime, which also
 means a program built on this library is panel-safe by construction — it is
